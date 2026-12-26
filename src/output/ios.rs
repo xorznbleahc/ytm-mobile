@@ -1,0 +1,269 @@
+//! AVPlayer, the audio session and the lock screen. Apple's player lives on the main
+//! thread, which keeps running behind the lock screen while sound plays, so every call
+//! is sent there, and what it's doing is left in `NOW` for the player's thread to read.
+
+use std::cell::RefCell;
+use std::ptr::NonNull;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use block2::RcBlock;
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, MainThreadMarker, msg_send};
+use objc2_av_foundation::*;
+use objc2_avf_audio::{AVAudioSession, AVAudioSessionCategoryPlayback};
+use objc2_core_foundation::CGSize;
+use objc2_core_media::CMTime;
+use objc2_foundation::{NSData, NSMutableDictionary, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSString, NSURL};
+use objc2_media_player::*;
+use objc2_ui_kit::{UIApplicationDidEnterBackgroundNotification, UIApplicationWillEnterForegroundNotification, UIImage};
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::Snapshot;
+use crate::player::Cmd;
+use crate::yt::Track;
+
+static NOW: Mutex<Snapshot> = Mutex::new(Snapshot { load: 0, position: 0.0, length: 0.0, playing: false });
+/// iOS stops an app that draws while in the background.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+struct Deck {
+    player: Retained<AVPlayer>,
+    tx: UnboundedSender<Cmd>,
+    load: u64,
+    track: Track,
+    artwork: Option<Retained<MPMediaItemArtwork>>,
+    /// Told once per load.
+    failed: bool,
+    /// What the lock screen was last told.
+    shown_playing: bool,
+    /// The last position logged, in steps of five seconds.
+    logged: u64,
+}
+
+thread_local!(static DECK: RefCell<Option<Deck>> = const { RefCell::new(None) });
+
+/// Run `f` on the main thread, soon.
+fn on_deck(f: impl FnOnce(&mut Deck, MainThreadMarker) + Send + 'static) {
+    DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        DECK.with(|d| {
+            if let Some(d) = d.borrow_mut().as_mut() {
+                f(d, mtm);
+            }
+        });
+    });
+}
+
+/// Called from `main`'s thread, once.
+pub fn init(tx: UnboundedSender<Cmd>, ctx: egui::Context) {
+    let mtm = MainThreadMarker::new().expect("started on the main thread");
+    // SAFETY: plain calls on the main thread, with the types Apple documents.
+    unsafe {
+        let session = AVAudioSession::sharedInstance();
+        if let Some(category) = AVAudioSessionCategoryPlayback
+            && let Err(e) = session.setCategory_error(category)
+        {
+            log::error!("audio session: {e}");
+        }
+        let player = AVPlayer::new(mtm);
+        DECK.with(|d| *d.borrow_mut() = Some(Deck { player, tx: tx.clone(), load: 0, track: Track::default(), artwork: None, failed: false, shown_playing: false, logged: 0 }));
+
+        observe(AVPlayerItemDidPlayToEndTimeNotification, |_| on_deck(|d, _| _ = d.tx.send(Cmd::Ended(d.load))));
+        observe(UIApplicationDidEnterBackgroundNotification, |_| HIDDEN.store(true, Relaxed));
+        observe(UIApplicationWillEnterForegroundNotification, move |_| {
+            HIDDEN.store(false, Relaxed);
+            ctx.request_repaint();
+        });
+
+        let center = MPRemoteCommandCenter::sharedCommandCenter();
+        // Play and pause act right here: iOS may have the app suspended, and wakes it for
+        // just this call.
+        command(&center.playCommand(), |_| on_deck(|d, _| d.play()));
+        command(&center.pauseCommand(), |_| on_deck(|d, _| d.player.pause()));
+        command(&center.togglePlayPauseCommand(), |_| on_deck(|d, _| d.toggle()));
+        let next = tx.clone();
+        command(&center.nextTrackCommand(), move |_| _ = next.send(Cmd::Next));
+        let previous = tx.clone();
+        command(&center.previousTrackCommand(), move |_| _ = previous.send(Cmd::Previous));
+        command(&center.changePlaybackPositionCommand(), move |e| {
+            // SAFETY: this command's events are of this class.
+            let e = e.cast::<MPChangePlaybackPositionCommandEvent>().as_ref();
+            _ = tx.send(Cmd::Seek(e.positionTime()));
+        });
+    }
+}
+
+/// SAFETY: `name` must be a notification's name.
+unsafe fn observe(name: &NSNotificationName, f: impl Fn(NonNull<NSNotification>) + 'static) {
+    let block = RcBlock::new(f);
+    let token = unsafe { NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) };
+    // Kept for as long as the app runs.
+    std::mem::forget(token);
+}
+
+unsafe fn command(command: &MPRemoteCommand, f: impl Fn(NonNull<MPRemoteCommandEvent>) + 'static) {
+    let block = RcBlock::new(move |e: NonNull<MPRemoteCommandEvent>| {
+        f(e);
+        MPRemoteCommandHandlerStatus::Success
+    });
+    unsafe { command.addTargetWithHandler(&block) };
+}
+
+impl Deck {
+    fn play(&self) {
+        // SAFETY: on the main thread (`Deck` never leaves it).
+        unsafe {
+            // Again each time: a call or another app may have taken the sound since.
+            if let Err(e) = AVAudioSession::sharedInstance().setActive_error(true) {
+                log::error!("audio session: {e}");
+            }
+            self.player.play();
+        }
+    }
+
+    fn toggle(&self) {
+        // SAFETY: as in `play`.
+        unsafe { if self.player.timeControlStatus() == AVPlayerTimeControlStatus::Paused { self.play() } else { self.player.pause() } }
+    }
+
+    /// What the player is doing, and to whom it matters: `NOW` and the lock screen.
+    fn look(&mut self) {
+        // SAFETY: as in `play`.
+        unsafe {
+            let finite = |t: CMTime| Some(t.seconds()).filter(|s| s.is_finite()).unwrap_or(0.0);
+            let item = self.player.currentItem();
+            let playing = item.is_some() && self.player.timeControlStatus() != AVPlayerTimeControlStatus::Paused;
+            let position = finite(self.player.currentTime());
+            let step = position as u64 / 5;
+            if playing && step != self.logged {
+                self.logged = step;
+                // `ios/try.sh` looks for this line.
+                log::info!("playing{} at {position:.0} s", if HIDDEN.load(Relaxed) { " in the background" } else { "" });
+            }
+            let length = item.as_ref().map_or(0.0, |i| finite(i.duration()));
+            *NOW.lock().unwrap() = Snapshot { load: self.load, position, length, playing };
+            if let Some(item) = item
+                && item.status() == AVPlayerItemStatus::Failed
+                && !std::mem::replace(&mut self.failed, true)
+            {
+                let why = item.error().map_or("This song couldn't be played.".into(), |e| e.localizedDescription().to_string());
+                let _ = self.tx.send(Cmd::Failed(self.load, why));
+            }
+            if playing != self.shown_playing {
+                self.show();
+            }
+        }
+    }
+
+    /// Tell the lock screen what's playing and where: it counts on from there by itself.
+    fn show(&mut self) {
+        // SAFETY: as in `play`; each key is given the type Apple documents for it.
+        unsafe {
+            self.shown_playing = self.player.timeControlStatus() != AVPlayerTimeControlStatus::Paused;
+            let position = Some(self.player.currentTime().seconds()).filter(|s| s.is_finite()).unwrap_or(0.0);
+            let length = f64::from(self.track.duration.unwrap_or(0));
+            let info = NSMutableDictionary::<NSString, AnyObject>::new();
+            let text = |key: &NSString, s: &str| info.insert(key, &NSString::from_str(s));
+            let number = |key: &NSString, n: f64| info.insert(key, &NSNumber::new_f64(n));
+            text(MPMediaItemPropertyTitle, &self.track.title);
+            text(MPMediaItemPropertyArtist, &self.track.artists);
+            if let Some(album) = &self.track.album {
+                text(MPMediaItemPropertyAlbumTitle, album);
+            }
+            number(MPMediaItemPropertyPlaybackDuration, length);
+            number(MPNowPlayingInfoPropertyElapsedPlaybackTime, position);
+            number(MPNowPlayingInfoPropertyPlaybackRate, if self.shown_playing { 1.0 } else { 0.0 });
+            if let Some(a) = &self.artwork {
+                info.insert(MPMediaItemPropertyArtwork, a);
+            }
+            MPNowPlayingInfoCenter::defaultCenter().setNowPlayingInfo(Some(&info));
+        }
+    }
+}
+
+/// The song that starts next, as load number `load`: the last one stops.
+pub fn describe(load: u64, track: &Track) {
+    let track = track.clone();
+    on_deck(move |d, _| {
+        (d.load, d.track, d.artwork, d.failed) = (load, track, None, false);
+        // SAFETY: on the main thread.
+        unsafe {
+            d.player.pause();
+            d.player.replaceCurrentItemWithPlayerItem(None);
+        }
+        d.show();
+    });
+}
+
+pub fn load(load: u64, url: &str, at: f64) {
+    let url = url.to_owned();
+    on_deck(move |d, mtm| {
+        if load != d.load {
+            return;
+        }
+        // SAFETY: on the main thread, with a valid address.
+        unsafe {
+            let Some(url) = NSURL::URLWithString(&NSString::from_str(&url)) else {
+                _ = d.tx.send(Cmd::Failed(load, "YouTube gave a broken address.".into()));
+                return;
+            };
+            let item = AVPlayerItem::playerItemWithURL(&url, mtm);
+            d.failed = false;
+            d.player.replaceCurrentItemWithPlayerItem(Some(&item));
+            if at > 0.0 {
+                d.player.seekToTime(CMTime::with_seconds(at, 600));
+            }
+        }
+        d.play();
+        d.show();
+    });
+}
+
+pub fn toggle() {
+    on_deck(|d, _| d.toggle());
+}
+
+pub fn pause() {
+    // SAFETY: on the main thread.
+    on_deck(|d, _| unsafe { d.player.pause() });
+}
+
+pub fn seek(to: f64) {
+    on_deck(move |d, _| {
+        // SAFETY: on the main thread. The lock screen is told once the player is there.
+        unsafe {
+            let done = RcBlock::new(|_: objc2::runtime::Bool| on_deck(|d, _| d.show()));
+            d.player.seekToTime_completionHandler(CMTime::with_seconds(to, 600), &done);
+        }
+    });
+}
+
+/// The playing song's cover, for the lock screen.
+pub fn artwork(bytes: Vec<u8>) {
+    on_deck(move |d, _| {
+        // SAFETY: the image lives as long as the block that hands it out.
+        unsafe {
+            let Some(image) = UIImage::imageWithData(&NSData::with_bytes(&bytes)) else { return };
+            let size = image.size();
+            let give = RcBlock::new(move |_: CGSize| NonNull::from(&*image));
+            // Sent by hand: the binding has this only for the Mac's images.
+            d.artwork = Some(msg_send![MPMediaItemArtwork::alloc(), initWithBoundsSize: size, requestHandler: &*give]);
+        }
+        d.show();
+    });
+}
+
+/// What the player was doing a moment ago; asks for the next look.
+pub fn snapshot() -> Snapshot {
+    on_deck(|d, _| d.look());
+    *NOW.lock().unwrap()
+}
+
+pub fn repaint(ctx: &egui::Context) {
+    if !HIDDEN.load(Relaxed) {
+        ctx.request_repaint();
+    }
+}

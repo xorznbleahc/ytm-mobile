@@ -1,0 +1,22 @@
+//! The sound. On iPhone, Apple's player with the lock screen's controls (`output/ios.rs`);
+//! elsewhere a silent clock, to try the screens on a PC.
+
+#[cfg(target_os = "ios")]
+#[path = "output/ios.rs"]
+mod imp;
+#[cfg(not(target_os = "ios"))]
+#[path = "output/silent.rs"]
+mod imp;
+
+pub use imp::*;
+
+/// What the player is doing.
+#[derive(Clone, Copy, Default)]
+pub struct Snapshot {
+    /// The number of the load this is about.
+    pub load: u64,
+    pub position: f64,
+    /// 0 while unknown.
+    pub length: f64,
+    pub playing: bool,
+}

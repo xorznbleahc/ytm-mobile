@@ -1,0 +1,22 @@
+# ytm-mobile
+
+An unofficial YouTube Music player for iPhone, in Rust. Android can come later: only
+`src/output/ios.rs` and `ios/` are Apple's.
+
+Stage 1, a test app: search, play, keep playing when locked, lock screen controls.
+
+Not affiliated with Google, YouTube or Aeri.
+
+## Build
+
+- **iPhone:** every push to `main` builds an unsigned `YTM-Mobile.ipa` on GitHub (Actions ›
+  the newest run › Artifacts). Install it with Sideloadly or AltStore.
+- **PC, to try the screens (no sound):** `cargo run`
+- **Tests:** `cargo test`, and `cargo test -- --ignored` to ask YouTube itself.
+- **Type-check the iPhone code on any computer:** `cargo check --target aarch64-apple-ios`
+
+## License
+
+GPL-3.0-only. The YouTube Music code, look, fonts and icons come from
+[ytm-rs (Aeri)](https://github.com/grapedjuice/ytm-rs), changed for phones in December 2026.
+Fonts: Inter (OFL), Lucide (ISC).

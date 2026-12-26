@@ -1,0 +1,54 @@
+name: iPhone app
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+concurrency:
+  group: ios
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build for iPhone
+        run: |
+          cargo build --locked --release --target aarch64-apple-ios
+          sh ios/bundle.sh target/aarch64-apple-ios/release/ytm-mobile iPhoneOS dist/Payload
+          cd dist && zip -qry YTM-Mobile.ipa Payload
+
+      # Unsigned: Sideloadly or AltStore signs it with your own Apple ID.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YTM-Mobile-ipa
+          path: dist/YTM-Mobile.ipa
+          if-no-files-found: error
+
+      - name: Build for the simulator
+        run: |
+          cargo build --locked --release --target aarch64-apple-ios-sim
+          sh ios/bundle.sh target/aarch64-apple-ios-sim/release/ytm-mobile iPhoneSimulator dist/sim
+
+      - name: Try it on a simulator
+        run: sh ios/try.sh "dist/sim/YTM Mobile.app" dist/shots
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: simulator
+          path: dist/shots
