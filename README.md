@@ -3,7 +3,7 @@
 An unofficial YouTube Music player for iPhone, in Rust. Android can come later: only
 `src/output/ios.rs` and `ios/` are Apple's.
 
-Stage 1, a test app: search, play, keep playing when locked, lock screen controls, and
+Home, Search (with Explore) and Library in the look of ytm-rs, radio, likes, search, play, keep playing when locked, lock screen controls, and
 signing in with Google for when YouTube refuses songs signed out.
 
 Not affiliated with Google, YouTube or Aeri.

@@ -11,14 +11,17 @@ use anyhow::Context;
 use serde_json::{Value, json};
 
 use crate::account::{self, Session};
+use crate::pages::{self, Browse, Found, Items, LIBRARY, Page, Rating, Shelf};
 use crate::{jsc, login, tv};
 
 const ORIGIN: &str = "https://music.youtube.com";
 pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 /// Accepts YouTube's cookie consent, so signed-out requests get content, not a consent page.
 const CONSENT: &str = "SOCS=CAISAiAD";
-/// The search chip "Songs" on music.youtube.com.
+/// The search chips "Songs", "Albums" and "Artists" on music.youtube.com.
 const SONGS: &str = "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D";
+const ALBUMS: &str = "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D";
+const ARTISTS: &str = "EgWKAQIgAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D";
 const VISIONOS_VERSION: &str = "1.02";
 /// How long songs are asked for signed in at once, after YouTube refused one signed out.
 const DISTRUST: Duration = Duration::from_secs(600);
@@ -28,10 +31,15 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artists: String,
+    /// The first artist's page.
+    pub artist_id: Option<String>,
     pub album: Option<String>,
     /// Seconds.
     pub duration: Option<u32>,
     pub cover: Option<String>,
+    /// "13M plays", where YouTube says it.
+    pub plays: Option<String>,
+    pub explicit: bool,
 }
 
 /// Where a song plays from.
@@ -51,7 +59,7 @@ struct SignInNeeded(String);
 
 impl std::fmt::Display for SignInNeeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "YouTube wants you to sign in to play this: tap Sign in at the top of Search. ({})", self.0)
+        write!(f, "YouTube wants you to sign in to play this: tap Sign in at the top of Home. ({})", self.0)
     }
 }
 
@@ -157,40 +165,115 @@ impl Api {
         Ok(web)
     }
 
-    pub async fn search(&self, query: &str) -> anyhow::Result<Vec<Track>> {
-        match self.search_once(query, false).await {
+    /// Songs, and what else goes by these words.
+    pub async fn search(&self, query: &str) -> anyhow::Result<Found> {
+        let ask = |params: Option<&str>| {
+            let mut body = json!({"query": query});
+            if let Some(p) = params {
+                body["params"] = json!(p);
+            }
+            async move { self.ask("search", body, false).await }
+        };
+        let (songs, all, artists, albums) = tokio::join!(ask(Some(SONGS)), ask(None), ask(Some(ARTISTS)), ask(Some(ALBUMS)));
+        // The songs are what's asked for; the rest shows when it's there.
+        let rest = |answer: anyhow::Result<Value>| answer.inspect_err(|e| log::warn!("search: {e:#}")).unwrap_or_default();
+        let (top, playlists) = pages::lead(&rest(all));
+        let shelves = [("Artists", pages::cards(&rest(artists))), ("Albums", pages::cards(&rest(albums))), ("Playlists", playlists)];
+        let shelves = shelves.into_iter().filter(|(_, cards)| !cards.is_empty()).map(|(title, cards)| Shelf { strap: None, title: title.into(), items: Items::Cards(cards) });
+        Ok(Found { top, songs: pages::songs(&songs?), shelves: shelves.collect() })
+    }
+
+    pub async fn page(&self, page: &Browse) -> anyhow::Result<Page> {
+        if LIBRARY.iter().any(|(_, id)| *id == page.id) {
+            return pages::library(&self.own("browse", json!({"browseId": page.id})).await?).context("YouTube Music sent your library in a form this app can't read");
+        }
+        let mut body = json!({"browseId": page.id});
+        if let Some(p) = &page.params {
+            body["params"] = json!(p);
+        }
+        pages::page(&self.ask("browse", body, true).await?).context("YouTube Music sent an empty page")
+    }
+
+    /// What comes after a page, for `pages::add_more`.
+    pub async fn more(&self, token: &str) -> anyhow::Result<Value> {
+        self.ask("browse", json!({"continuation": token}), true).await
+    }
+
+    /// Ask as the signed-in account, or not at all.
+    async fn own(&self, what: &str, body: Value) -> anyhow::Result<Value> {
+        let session = self.session().await?.context("Sign in at the top of Home first.")?;
+        self.ask_once(what, &body, false, Some(&session)).await
+    }
+
+    /// Songs like this one, itself the first.
+    pub async fn radio(&self, id: &str) -> anyhow::Result<Vec<Track>> {
+        let body = json!({"videoId": id, "playlistId": format!("RDAMVM{id}"), "params": "wAEB8gECeAE%3D", "enablePersistentPlaylistPanel": true, "isAudioOnly": true, "tunerSettingValue": "AUTOMIX_SETTING_NORMAL"});
+        let songs = pages::radio(&self.ask("next", body, true).await?);
+        anyhow::ensure!(songs.len() > 1, "YouTube Music has no radio for this song");
+        Ok(songs)
+    }
+
+    pub async fn rating(&self, id: &str) -> anyhow::Result<Rating> {
+        pages::rating(&self.own("next", json!({"videoId": id, "isAudioOnly": true})).await?, id).context("no rating in the answer")
+    }
+
+    pub async fn rate(&self, id: &str, rating: Rating) -> anyhow::Result<()> {
+        let what = match rating {
+            Rating::Like => "like/like",
+            Rating::Dislike => "like/dislike",
+            Rating::None => "like/removelike",
+        };
+        self.own(what, json!({"target": {"videoId": id}})).await.map(|_| ())
+    }
+
+    /// Ask YouTube Music; `personal`: as the signed-in account, when there is one.
+    async fn ask(&self, what: &str, body: Value, personal: bool) -> anyhow::Result<Value> {
+        if personal {
+            let answer = match self.session().await {
+                Ok(None) => None,
+                Ok(Some(session)) => Some(self.ask_once(what, &body, false, Some(&session)).await),
+                Err(e) => Some(Err(e)),
+            };
+            match answer {
+                Some(Ok(v)) => return Ok(v),
+                // Most pages are anyone's to see.
+                Some(Err(e)) => log::warn!("{what} signed in: {e:#}; asking signed out"),
+                None => {}
+            }
+        }
+        match self.ask_once(what, &body, false, None).await {
             // YouTube refuses the odd request at random; a fresh visitor ID settles the rest.
             Err(e) => {
-                log::warn!("search: {e:#}; trying again");
-                self.search_once(query, true).await
+                log::warn!("{what}: {e:#}; trying again");
+                self.ask_once(what, &body, true, None).await
             }
             ok => ok,
         }
     }
 
-    async fn search_once(&self, query: &str, fresh: bool) -> anyhow::Result<Vec<Track>> {
+    async fn ask_once(&self, what: &str, body: &Value, fresh: bool, session: Option<&Session>) -> anyhow::Result<Value> {
         let web = self.web(fresh).await?;
-        let body = json!({
-            "context": {"client": {"clientName": "WEB_REMIX", "clientVersion": web.version, "hl": "en", "gl": "US", "visitorData": web.visitor}},
-            "query": query,
-            "params": SONGS,
-        });
-        let answer: Value = self
+        let visitor = session.map_or(&web.visitor, |s| &s.visitor);
+        let mut body = body.clone();
+        body["context"] = json!({"client": {"clientName": "WEB_REMIX", "clientVersion": web.version, "hl": "en", "gl": "US", "visitorData": visitor}});
+        let request = self
             .http
-            .post(format!("{ORIGIN}/youtubei/v1/search?prettyPrint=false"))
+            .post(format!("{ORIGIN}/youtubei/v1/{what}?prettyPrint=false"))
             .header("Origin", ORIGIN)
             .header("Referer", ORIGIN)
-            .header("Cookie", CONSENT)
             .header("X-YouTube-Client-Name", "67")
             .header("X-YouTube-Client-Version", &web.version)
-            .header("X-Goog-Visitor-Id", &web.visitor)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(parse_search(&answer))
+            .header("X-Goog-Visitor-Id", visitor)
+            .json(&body);
+        let request = match session {
+            Some(s) => s.sign(request, ORIGIN)?,
+            None => request.header("Cookie", CONSENT),
+        };
+        let answer = request.send().await?.error_for_status()?;
+        if let Some(s) = session {
+            self.keep(&s.cookie, &account::set_cookies(answer.headers())).await;
+        }
+        Ok(answer.json().await?)
     }
 
     /// Where a song plays from: its HLS audio playlist (AAC, in the packed form Apple's
@@ -277,34 +360,6 @@ fn hls_audio(master: &str) -> Option<String> {
     between(line, "URI=\"", "\"").map(str::to_owned)
 }
 
-fn parse_search(v: &Value) -> Vec<Track> {
-    arr(&v["contents"]["tabbedSearchResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"]["contents"])
-        .iter()
-        .flat_map(|s| arr(&s["musicShelfRenderer"]["contents"]))
-        .filter_map(|i| song(&i["musicResponsiveListItemRenderer"]))
-        .collect()
-}
-
-fn song(r: &Value) -> Option<Track> {
-    let runs = |i: usize| arr(&r["flexColumns"][i]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"]);
-    let title: String = runs(0).iter().filter_map(|r| r["text"].as_str()).collect();
-    let id = r["playlistItemData"]["videoId"].as_str()?.to_owned();
-    // The second column: "Artist & Artist • Album • 3:22".
-    let line: String = runs(1).iter().filter_map(|r| r["text"].as_str()).collect();
-    let mut parts: Vec<&str> = line.split(" • ").map(str::trim).filter(|p| !p.is_empty() && *p != "Song").collect();
-    let duration = parts.last().and_then(|p| seconds(p));
-    if duration.is_some() {
-        parts.pop();
-    }
-    let cover = arr(&r["thumbnail"]["musicThumbnailRenderer"]["thumbnail"]["thumbnails"]).last().and_then(|t| t["url"].as_str()).map(str::to_owned);
-    (!title.is_empty()).then(|| Track { id, title, artists: parts.first().map(|s| s.to_string()).unwrap_or_default(), album: parts.get(1).map(|s| s.to_string()), duration, cover })
-}
-
-/// "3:22" → 202.
-fn seconds(s: &str) -> Option<u32> {
-    s.contains(':').then(|| s.split(':').try_fold(0u32, |acc, p| acc.checked_mul(60)?.checked_add(p.parse().ok()?))).flatten()
-}
-
 /// A cover at `px` square: Google's image host takes the size in the address.
 pub fn sized(url: &str, px: u32) -> String {
     match url.rfind('=') {
@@ -328,17 +383,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_a_song_row() {
-        let runs = |t: &[&str]| json!({"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": t.iter().map(|t| json!({"text": t})).collect::<Vec<_>>()}}});
-        let row = json!({"playlistItemData": {"videoId": "abc"}, "flexColumns": [runs(&["Title"]), runs(&["A", " & ", "B", " • ", "Album", " • ", "3:22"])]});
-        let t = song(&row).unwrap();
-        assert_eq!((t.title.as_str(), t.artists.as_str(), t.album.as_deref(), t.duration), ("Title", "A & B", Some("Album"), Some(202)));
-        assert_eq!(song(&json!({})), None);
-    }
-
-    #[test]
-    fn times_and_cover_sizes() {
-        assert_eq!((seconds("1:02:03"), seconds("Album: x"), seconds("99")), (Some(3723), None, None));
+    fn cover_sizes() {
         assert_eq!(sized("https://lh3.googleusercontent.com/x=w60-h60-l90-rj", 544), "https://lh3.googleusercontent.com/x=w544-h544-l90-rj");
         assert_eq!(sized("https://i.ytimg.com/vi/x/default.jpg?a=b", 544), "https://i.ytimg.com/vi/x/default.jpg?a=b");
     }
@@ -355,10 +400,61 @@ mod tests {
     #[ignore]
     async fn finds_and_opens_a_real_song() {
         let api = Api::new().unwrap();
-        let songs = api.search("daft punk one more time").await.unwrap();
-        assert!(songs.len() > 5 && songs[0].duration.is_some() && songs[0].cover.is_some(), "{songs:?}");
+        let found = api.search("daft punk one more time").await.unwrap();
+        let songs = &found.songs;
+        assert!(found.top.is_some() && found.shelves.len() > 1 && songs.len() > 5 && songs[0].duration.is_some() && songs[0].cover.is_some(), "{songs:?}");
         let playlist = String::from_utf8(api.image(&api.stream(&songs[0].id, |_| ()).await.unwrap().url).await.unwrap()).unwrap();
         let segment = playlist.lines().find(|l| l.starts_with("https://")).unwrap();
         assert!(playlist.starts_with("#EXTM3U") && api.image(segment).await.unwrap().starts_with(b"ID3"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn explores_and_plays_a_real_radio() {
+        let api = Api::new().unwrap();
+        let explore = api.page(&Browse::new(pages::EXPLORE)).await.unwrap();
+        let Items::Links(links) = &explore.shelves[0].items else { panic!("{:?}", explore.shelves[0]) };
+        assert_eq!(links.len(), 3);
+        for link in links {
+            let page = api.page(&link.page).await.unwrap();
+            assert!(page.kind == pages::Kind::Titled && page.title == link.title && !page.shelves.is_empty(), "{page:?}");
+        }
+        let moods = explore.shelves.iter().skip(1).find_map(|s| if let Items::Links(l) = &s.items { Some(l) } else { None }).unwrap();
+        assert!(moods[0].color.is_some() && api.page(&moods[0].page).await.unwrap().shelves.len() > 1);
+        let radio = api.radio("J7p4bzqLvCw").await.unwrap();
+        assert!(radio.len() > 10 && radio[0].id == "J7p4bzqLvCw" && radio.iter().all(|t| t.cover.is_some() && !t.artists.is_empty()), "{radio:?}");
+        // Nothing of an account's without one.
+        assert!(api.page(&Browse::new(LIBRARY[0].1)).await.is_err() && api.rating("J7p4bzqLvCw").await.is_err());
+    }
+
+    /// Every kind of page, reached the way a finger would.
+    #[tokio::test]
+    #[ignore]
+    async fn opens_real_pages() {
+        use pages::{Card, HOME, Kind, Target};
+        let api = Api::new().unwrap();
+        let mut home = api.page(&Browse::new(HOME)).await.unwrap();
+        assert!(home.kind == Kind::Home && home.chips.len() > 3, "{:?}", home.chips);
+        let first = home.shelves.len();
+        let after = api.more(home.more.as_ref().unwrap()).await.unwrap();
+        pages::add_more(&mut home, &after);
+        assert!(home.shelves.len() > first);
+        assert!(home.shelves.iter().any(|s| matches!(&s.items, Items::Songs(t) if t.iter().all(|t| t.cover.is_some() && !t.artists.is_empty()))));
+        let chip = api.page(&home.chips[0].page).await.unwrap();
+        assert!(chip.chips[0].selected);
+
+        let found = api.search("daft punk").await.unwrap();
+        let Some(Card { target: Target::Page(artist), round: true, .. }) = &found.top else { panic!("{:?}", found.top) };
+        let artist = api.page(artist).await.unwrap();
+        assert!(artist.kind == Kind::Artist && artist.tracks.len() > 3 && artist.shelves.len() > 2 && artist.subtitle.contains("audience"), "{artist:?}");
+        let mut seen = Vec::new();
+        for shelf in &found.shelves {
+            let Items::Cards(cards) = &shelf.items else { panic!() };
+            let Target::Page(page) = &cards[0].target else { panic!() };
+            let page = api.page(page).await.unwrap();
+            assert!(!page.title.is_empty() && !page.tracks.is_empty() && page.tracks.iter().all(|t| t.cover.is_some() && (t.duration.is_some() || page.kind == Kind::Artist)), "{page:?}");
+            seen.push(page.kind);
+        }
+        assert_eq!(seen, [Kind::Artist, Kind::Album, Kind::Playlist]);
     }
 }

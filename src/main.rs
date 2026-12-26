@@ -1,10 +1,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod account;
+mod art;
 mod jsc;
 mod login;
 mod output;
+mod pages;
 mod player;
+mod shader;
 mod tv;
 mod ui;
 mod yt;
@@ -21,5 +24,5 @@ fn main() -> eframe::Result {
         // egui asks for more than some iPhones' chips have: ask for just what this one does.
         setup.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() });
     }
-    eframe::run_native("YTM Mobile", options, Box::new(|cc| Ok(Box::new(ui::App::new(&cc.egui_ctx)?))))
+    eframe::run_native("YTM Mobile", options, Box::new(|cc| Ok(Box::new(ui::App::new(&cc.egui_ctx, cc.wgpu_render_state.as_ref())?))))
 }
