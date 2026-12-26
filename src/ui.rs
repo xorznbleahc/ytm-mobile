@@ -37,6 +37,8 @@ pub struct App {
     /// its colors.
     glow: Option<(String, TextureHandle, Color32)>,
     open: bool,
+    /// "Sign out" was tapped once: the second tap does it.
+    sure: bool,
     /// Where the finger holds the progress bar, 0 to 1.
     seeking: Option<f32>,
 }
@@ -52,7 +54,7 @@ impl App {
         if !query.is_empty() {
             player.send(Cmd::Search(query.clone()));
         }
-        Ok(Self { player, query, textures: HashMap::new(), glow: None, open: false, seeking: None })
+        Ok(Self { player, query, textures: HashMap::new(), glow: None, open: false, sure: false, seeking: None })
     }
 
     /// The texture of a cover, asked for when it isn't here yet.
@@ -110,6 +112,7 @@ impl App {
         let left = area.left() + MARGIN;
         let width = area.width() - 2.0 * MARGIN;
         ui.painter().text(pos2(left, area.top() + 12.0), Align2::LEFT_TOP, "Search", bold(32.0), TEXT);
+        self.account(ui, s, pos2(area.right() - MARGIN, area.top() + 32.0));
 
         let field = Rect::from_min_size(pos2(left, area.top() + 62.0), vec2(width, 48.0));
         ui.painter().rect_filled(field, 21, GLASS);
@@ -181,6 +184,30 @@ impl App {
         s.results = results;
     }
 
+    /// "Sign in" or "Sign out", its right middle at `at`.
+    fn account(&mut self, ui: &mut Ui, s: &State, at: Pos2) {
+        let label = match (s.signing_in, s.signed_in, self.sure) {
+            (true, ..) => "Signing in…",
+            (_, false, _) => "Sign in",
+            (_, true, false) => "Sign out",
+            (_, true, true) => "Really sign out?",
+        };
+        let shown = ui.painter().text(at, Align2::RIGHT_CENTER, label, semibold(15.0), if s.signed_in { DIM } else { ACCENT });
+        let r = ui.interact(Rect::from_center_size(shown.center(), vec2(shown.width() + 16.0, TOUCH)), ui.scope_id().with("account"), Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !s.signing_in, label));
+        if r.clicked() && !s.signing_in {
+            match (s.signed_in, self.sure) {
+                (false, _) => self.player.send(Cmd::SignIn),
+                (true, false) => return self.sure = true,
+                (true, true) => self.player.send(Cmd::SignOut),
+            }
+        }
+        // Any other tap takes it back.
+        if ui.input(|i| i.pointer.any_click()) {
+            self.sure = false;
+        }
+    }
+
     fn mini(&mut self, ui: &mut Ui, s: &mut State, track: &Track, rect: Rect) {
         let bar = ui.interact(rect, ui.scope_id().with("mini"), Sense::click());
         ui.painter().rect_filled(rect, 18, GLASS);
@@ -189,9 +216,10 @@ impl App {
         let end = rect.right() - 8.0 - TOUCH * 2.0;
         let x = cover.right() + 12.0;
         line(ui, pos2(x, rect.center().y - 9.0), end - x - 8.0, &track.title, semibold(15.0), TEXT);
-        let (under, color) = match &s.error {
-            Some(e) => (e.as_str(), ERROR),
-            None => (track.artists.as_str(), DIM),
+        let (under, color) = match (&s.error, &s.note) {
+            (Some(e), _) => (e.as_str(), ERROR),
+            (_, Some(n)) => (n.as_str(), DIM),
+            _ => (track.artists.as_str(), DIM),
         };
         line(ui, pos2(x, rect.center().y + 10.0), end - x - 8.0, under, FontId::proportional(13.0), color);
         self.play_button(ui, s, pos2(end + TOUCH / 2.0, rect.center().y), 24.0, TEXT);
@@ -275,9 +303,9 @@ impl App {
         if button(ui, pos2(area.center().x + 88.0, y), FORWARD, 30.0, TEXT, "Next song") {
             self.player.send(Cmd::Next);
         }
-        if let Some(e) = &s.error {
-            let text = ui.painter().layout(e.clone(), FontId::proportional(14.0), ERROR, width);
-            ui.painter().galley(pos2(left, y + 48.0), text, ERROR);
+        if let Some((e, color)) = s.error.as_ref().map(|e| (e, ERROR)).or(s.note.as_ref().map(|n| (n, DIM))) {
+            let text = ui.painter().layout(e.clone(), FontId::proportional(14.0), color, width);
+            ui.painter().galley(pos2(left, y + 48.0), text, color);
         }
     }
 }

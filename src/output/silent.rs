@@ -5,7 +5,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::Snapshot;
 use crate::player::Cmd;
-use crate::yt::Track;
+use crate::yt::{Source, Track};
 
 #[derive(Default)]
 struct Clock {
@@ -36,7 +36,7 @@ pub fn describe(load: u64, track: &Track) {
     with(|c| (c.load, c.length, c.at, c.since) = (load, track.duration.unwrap_or(0).into(), 0.0, None));
 }
 
-pub fn load(_load: u64, _url: &str, at: f64) {
+pub fn load(_load: u64, _source: &Source, at: f64) {
     with(|c| (c.at, c.since) = (at, Some(Instant::now())));
 }
 

@@ -38,14 +38,26 @@ xcrun simctl launch "$phone" "$id"
 sleep 4
 shot 3-back "$2"
 
-# Ten seconds long, so songs end while in the background.
-start "$PWD/$2/short.txt" "$audio/fileSequence0.aac"
+# Six seconds of ten, so songs end while in the background. Given a length, a song is
+# loaded as YouTube's plain files are.
+SIMCTL_CHILD_YTM_TEST_LENGTH=6 start "$PWD/$2/short.txt" "$audio/fileSequence0.aac"
 sleep 23
 shot 4-list "$2"
 xcrun simctl launch "$phone" com.apple.Preferences
 sleep 35
 
-grep ytm_mobile "$2/playlist.txt" "$2/short.txt" || true
+# YouTube's player script solved by the phone's JavaScript, then Google's sign-in page.
+SIMCTL_CHILD_YTM_TEST_SIGN_IN=1 xcrun simctl launch --terminate-running-process --stderr="$PWD/$2/sign-in.txt" "$phone" "$id"
+for _ in $(seq 60); do
+  sleep 2
+  if grep -q "sign-in page shown" "$2/sign-in.txt"; then break; fi
+done
+sleep 12
+shot 5-sign-in "$2"
+
+grep ytm_mobile "$2/playlist.txt" "$2/short.txt" "$2/sign-in.txt" || true
 grep -q "keyboard up" "$2/playlist.txt"
 grep -q "playing in the background" "$2/playlist.txt"
 test "$(grep -c "starting song .* in the background" "$2/short.txt")" -ge 2
+grep -q "player solves" "$2/sign-in.txt"
+grep -q "sign-in page shown" "$2/sign-in.txt"

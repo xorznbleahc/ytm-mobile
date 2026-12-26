@@ -11,7 +11,7 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{AnyThread, MainThreadMarker, msg_send};
+use objc2::{AnyThread, MainThreadMarker, class, msg_send};
 use objc2_av_foundation::*;
 use objc2_avf_audio::{AVAudioSession, AVAudioSessionCategoryPlayback};
 use objc2_core_foundation::CGSize;
@@ -23,7 +23,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::Snapshot;
 use crate::player::Cmd;
-use crate::yt::Track;
+use crate::yt::{Source, Track};
 
 static NOW: Mutex<Snapshot> = Mutex::new(Snapshot { load: 0, position: 0.0, length: 0.0, playing: false });
 /// iOS stops an app that draws while in the background.
@@ -35,6 +35,8 @@ struct Deck {
     load: u64,
     track: Track,
     artwork: Option<Retained<MPMediaItemArtwork>>,
+    /// The playing file's length, where Apple's player reads it wrong.
+    length: Option<f64>,
     /// Told once per load.
     failed: bool,
     /// What the lock screen was last told.
@@ -72,7 +74,7 @@ pub fn init(tx: UnboundedSender<Cmd>, ctx: egui::Context) {
             log::error!("audio session: {e}");
         }
         let player = AVPlayer::new(mtm);
-        DECK.with(|d| *d.borrow_mut() = Some(Deck { player, tx: tx.clone(), load: 0, track: Track::default(), artwork: None, failed: false, shown_playing: false, logged: 0 }));
+        DECK.with(|d| *d.borrow_mut() = Some(Deck { player, tx: tx.clone(), load: 0, track: Track::default(), artwork: None, length: None, failed: false, shown_playing: false, logged: 0 }));
 
         observe(AVPlayerItemDidPlayToEndTimeNotification, |_| on_deck(|d, _| _ = d.tx.send(Cmd::Ended(d.load))));
         observe(UIApplicationDidEnterBackgroundNotification, |_| HIDDEN.store(true, Relaxed));
@@ -170,7 +172,7 @@ impl Deck {
                 // `ios/try.sh` looks for this line.
                 log::info!("playing{} at {position:.0} s", if HIDDEN.load(Relaxed) { " in the background" } else { "" });
             }
-            let length = item.as_ref().map_or(0.0, |i| finite(i.duration()));
+            let length = self.length.unwrap_or_else(|| item.as_ref().map_or(0.0, |i| finite(i.duration())));
             *NOW.lock().unwrap() = Snapshot { load: self.load, position, length, playing };
             if let Some(item) = item
                 && item.status() == AVPlayerItemStatus::Failed
@@ -225,8 +227,8 @@ pub fn describe(load: u64, track: &Track) {
     });
 }
 
-pub fn load(load: u64, url: &str, at: f64) {
-    let url = url.to_owned();
+pub fn load(load: u64, source: &Source, at: f64) {
+    let Source { url, agent, length } = source.clone();
     on_deck(move |d, mtm| {
         if load != d.load {
             return;
@@ -237,7 +239,22 @@ pub fn load(load: u64, url: &str, at: f64) {
                 _ = d.tx.send(Cmd::Failed(load, "YouTube gave a broken address.".into()));
                 return;
             };
-            let item = AVPlayerItem::playerItemWithURL(&url, mtm);
+            let item = match agent {
+                None => AVPlayerItem::playerItemWithURL(&url, mtm),
+                Some(agent) => {
+                    let headers = NSMutableDictionary::<NSString, AnyObject>::new();
+                    headers.insert(&*NSString::from_str("User-Agent"), &NSString::from_str(agent));
+                    let options = NSMutableDictionary::<NSString, AnyObject>::new();
+                    options.insert(&*NSString::from_str("AVURLAssetHTTPHeaderFieldsKey"), &headers);
+                    let asset: Retained<AnyObject> = msg_send![class!(AVURLAsset), URLAssetWithURL: &*url, options: &*options];
+                    msg_send![class!(AVPlayerItem), playerItemWithAsset: &*asset]
+                }
+            };
+            // YouTube's plain files count as twice their length: silence would follow.
+            if let Some(length) = length {
+                item.setForwardPlaybackEndTime(CMTime::with_seconds(length, 600));
+            }
+            d.length = length;
             // `ios/try.sh` looks for this line.
             log::info!("starting song {load}{}", if HIDDEN.load(Relaxed) { " in the background" } else { "" });
             d.failed = false;

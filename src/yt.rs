@@ -1,13 +1,17 @@
-//! Song search and streams from YouTube Music, signed out.
+//! Song search and streams from YouTube Music: signed out, or signed in where YouTube asks.
 //!
 //! Adapted from ytm-rs (`ytmapi.rs`, `ytm.rs`, `innertube.rs`, `model.rs`), GPL-3.0,
 //! https://github.com/grapedjuice/ytm-rs. Its notes on YouTube's behavior still apply:
 //! the visionOS client gets plain URLs that need no signature or PO token.
 
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde_json::{Value, json};
+
+use crate::account::{self, Session};
+use crate::{jsc, login, tv};
 
 const ORIGIN: &str = "https://music.youtube.com";
 pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
@@ -16,6 +20,8 @@ const CONSENT: &str = "SOCS=CAISAiAD";
 /// The search chip "Songs" on music.youtube.com.
 const SONGS: &str = "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D";
 const VISIONOS_VERSION: &str = "1.02";
+/// How long songs are asked for signed in at once, after YouTube refused one signed out.
+const DISTRUST: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {
@@ -28,6 +34,35 @@ pub struct Track {
     pub cover: Option<String>,
 }
 
+/// Where a song plays from.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub struct Source {
+    pub url: String,
+    /// The browser its address was made for.
+    pub agent: Option<&'static str>,
+    /// Seconds, where Apple's player reads the file's length wrong.
+    pub length: Option<f64>,
+}
+
+/// YouTube wants an account for this song, or on this connection.
+#[derive(Debug)]
+struct SignInNeeded(String);
+
+impl std::fmt::Display for SignInNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "YouTube wants you to sign in to play this: tap Sign in at the top of Search. ({})", self.0)
+    }
+}
+
+impl std::error::Error for SignInNeeded {}
+
+struct Account {
+    cookie: String,
+    /// Known once YouTube has checked the cookies, in this run.
+    session: Option<Session>,
+}
+
 #[derive(Clone)]
 struct Web {
     version: String,
@@ -37,12 +72,73 @@ struct Web {
 pub struct Api {
     http: reqwest::Client,
     web: tokio::sync::Mutex<Option<Web>>,
+    account: tokio::sync::Mutex<Option<Account>>,
+    solver: jsc::Solver,
+    refused: Mutex<Option<Instant>>,
 }
 
 impl Api {
     pub fn new() -> anyhow::Result<Self> {
         let http = reqwest::Client::builder().user_agent(UA).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(20)).build()?;
-        Ok(Self { http, web: Default::default() })
+        let account = login::saved().map(|cookie| Account { cookie, session: None });
+        Ok(Self { http, web: Default::default(), account: account.into(), solver: Default::default(), refused: Default::default() })
+    }
+
+    pub async fn signed_in(&self) -> bool {
+        self.account.lock().await.is_some()
+    }
+
+    /// Take the cookies from the sign-in page, once YouTube knows them.
+    pub async fn sign_in(&self, cookie: &str) -> anyhow::Result<()> {
+        let session = Session::check(&self.http, cookie).await?;
+        login::save(&session.cookie);
+        *self.account.lock().await = Some(Account { cookie: session.cookie.clone(), session: Some(session) });
+        Ok(())
+    }
+
+    pub async fn sign_out(&self) {
+        *self.account.lock().await = None;
+        login::forget();
+    }
+
+    /// The session, checked with YouTube the first time; `None` when signed out.
+    async fn session(&self) -> anyhow::Result<Option<Session>> {
+        let mut slot = self.account.lock().await;
+        let Some(account) = slot.as_mut() else { return Ok(None) };
+        if account.session.is_none() {
+            let session = Session::check(&self.http, &account.cookie).await?;
+            login::save(&session.cookie);
+            (account.cookie, account.session) = (session.cookie.clone(), Some(session));
+        }
+        Ok(account.session.clone())
+    }
+
+    /// Take in the cookies Google answered a request made with `old` with.
+    async fn keep(&self, old: &str, newer: &[String]) {
+        let mut slot = self.account.lock().await;
+        // Signed out meanwhile, or in as someone else.
+        let Some(account) = slot.as_mut().filter(|a| account::same_login(&a.cookie, old)) else { return };
+        if let Some(cookie) = account::updated(&account.cookie, newer) {
+            login::save(&cookie);
+            if let Some(s) = &mut account.session {
+                s.cookie = cookie.clone();
+            }
+            account.cookie = cookie;
+        }
+    }
+
+    /// Keep the session alive; asked for every few minutes.
+    pub async fn refresh(&self) {
+        let Some(cookie) = self.account.lock().await.as_ref().map(|a| a.cookie.clone()) else { return };
+        match account::rotate(&self.http, &cookie).await {
+            Ok(newer) => self.keep(&cookie, &newer).await,
+            Err(e) => log::warn!("refreshing the session: {e:#}"),
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub async fn try_solver(&self) {
+        jsc::try_out(&self.http).await;
     }
 
     /// The client version and visitor ID from music.youtube.com, read once a run or when
@@ -98,19 +194,35 @@ impl Api {
     }
 
     /// Where a song plays from: its HLS audio playlist (AAC, in the packed form Apple's
-    /// player takes), or the plain AAC file when it has no playlist.
-    pub async fn stream(&self, id: &str) -> anyhow::Result<String> {
+    /// player takes), or the plain AAC file when it has no playlist. Signed in, YouTube is
+    /// asked as a TV where it refuses that; `held` is told how long it holds the song back.
+    pub async fn stream(&self, id: &str, held: impl Fn(f64)) -> anyhow::Result<Source> {
         // For `ios/try.sh`: YouTube takes GitHub's servers for bots and gives them no songs.
         if let Ok(url) = std::env::var("YTM_TEST_STREAM") {
-            return Ok(url);
+            let length = std::env::var("YTM_TEST_LENGTH").ok().and_then(|l| l.parse().ok());
+            return Ok(Source { url, agent: length.map(|_| UA), length });
         }
-        match self.stream_once(id, false).await {
-            Err(e) => {
-                log::warn!("stream {id}: {e:#}; trying again");
-                self.stream_once(id, true).await
+        let distrusted = self.refused.lock().unwrap().is_some_and(|at| at.elapsed() < DISTRUST);
+        if !distrusted || !self.signed_in().await {
+            let answer = match self.stream_once(id, false).await {
+                // A fresh visitor doesn't change that.
+                Err(e) if !e.is::<SignInNeeded>() => {
+                    log::warn!("stream {id}: {e:#}; trying again");
+                    self.stream_once(id, true).await
+                }
+                answer => answer,
+            };
+            match answer {
+                Ok(url) => return Ok(Source { url, ..Default::default() }),
+                Err(e) if e.is::<SignInNeeded>() && self.signed_in().await => *self.refused.lock().unwrap() = Some(Instant::now()),
+                Err(e) => return Err(e),
             }
-            ok => ok,
         }
+        let Some(session) = self.session().await? else { anyhow::bail!("Sign in to play this song.") };
+        let player = self.solver.player(&self.http).await?;
+        let (stream, newer) = tv::stream(&self.http, &session, &player, id, held).await;
+        self.keep(&session.cookie, &newer).await;
+        stream
     }
 
     async fn stream_once(&self, id: &str, fresh: bool) -> anyhow::Result<String> {
@@ -140,6 +252,9 @@ impl Api {
             .json()
             .await?;
         let status = &answer["playabilityStatus"];
+        if status["status"] == "LOGIN_REQUIRED" {
+            anyhow::bail!(SignInNeeded(status["reason"].as_str().unwrap_or_default().to_owned()));
+        }
         anyhow::ensure!(status["status"] == "OK", "{}", status["reason"].as_str().unwrap_or("YouTube won't play this song"));
         let streams = &answer["streamingData"];
         if let Some(master) = streams["hlsManifestUrl"].as_str() {
@@ -198,11 +313,11 @@ pub fn sized(url: &str, px: u32) -> String {
     }
 }
 
-fn arr(v: &Value) -> &[Value] {
+pub fn arr(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
+pub fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let i = s.find(start)? + start.len();
     let j = s[i..].find(end)?;
     Some(&s[i..i + j])
@@ -242,7 +357,7 @@ mod tests {
         let api = Api::new().unwrap();
         let songs = api.search("daft punk one more time").await.unwrap();
         assert!(songs.len() > 5 && songs[0].duration.is_some() && songs[0].cover.is_some(), "{songs:?}");
-        let playlist = String::from_utf8(api.image(&api.stream(&songs[0].id).await.unwrap()).await.unwrap()).unwrap();
+        let playlist = String::from_utf8(api.image(&api.stream(&songs[0].id, |_| ()).await.unwrap().url).await.unwrap()).unwrap();
         let segment = playlist.lines().find(|l| l.starts_with("https://")).unwrap();
         assert!(playlist.starts_with("#EXTM3U") && api.image(segment).await.unwrap().starts_with(b"ID3"));
     }

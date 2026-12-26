@@ -1,7 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod account;
+mod jsc;
+mod login;
 mod output;
 mod player;
+mod tv;
 mod ui;
 mod yt;
 

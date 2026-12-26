@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::output::{self, Snapshot};
-use crate::yt::{Api, Track, sized};
+use crate::login;
+use crate::yt::{Api, Source, Track, sized};
 
 /// How soon a failed look-up of the next song's stream is tried again.
 const AGAIN: Duration = Duration::from_secs(60);
@@ -16,6 +17,8 @@ const AGAIN: Duration = Duration::from_secs(60);
 const FRESH: Duration = Duration::from_secs(4 * 3600);
 /// Back restarts the song after this many seconds, as other players do.
 const RESTART: f64 = 3.0;
+/// How often Google is asked for the session's newer cookies.
+const REFRESH: Duration = Duration::from_secs(600);
 const COVERS_KEPT: usize = 200;
 pub const COVER_PX: u32 = 544;
 pub const THUMB_PX: u32 = 120;
@@ -33,7 +36,14 @@ pub enum Cmd {
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     Failed(u64, String),
     Found(u64, Result<Vec<Track>, String>),
-    Resolved(String, Result<String, String>),
+    Resolved(String, Result<Source, String>),
+    /// YouTube holds this song back for so many seconds: its ads would run that long.
+    Held(String, f64),
+    SignIn,
+    /// The sign-in page's cookies, or none when it was closed.
+    Cookie(Option<String>),
+    SignedIn(Result<bool, String>),
+    SignOut,
     Fetched(String, Option<(egui::ColorImage, Vec<u8>)>),
 }
 
@@ -49,6 +59,11 @@ pub struct State {
     pub position: f64,
     pub length: f64,
     pub error: Option<String>,
+    /// Why the song isn't playing yet.
+    pub note: Option<String>,
+    pub signed_in: bool,
+    /// The sign-in page is open, or its session is being checked.
+    pub signing_in: bool,
     /// Covers by address; `None` while on their way or when they failed.
     pub covers: HashMap<String, Option<egui::ColorImage>>,
 }
@@ -63,7 +78,7 @@ impl State {
 #[derive(Clone)]
 enum Stream {
     Looking,
-    Ready(String),
+    Ready(Source),
     Failed,
 }
 
@@ -111,6 +126,19 @@ struct Engine {
 impl Engine {
     async fn run(mut self, mut rx: UnboundedReceiver<Cmd>) {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(Cmd::SignedIn(Ok(api.signed_in().await)));
+            #[cfg(target_os = "ios")]
+            if std::env::var_os("YTM_TEST_SIGN_IN").is_some() {
+                api.try_solver().await;
+                let _ = tx.send(Cmd::SignIn);
+            }
+            loop {
+                api.refresh().await;
+                tokio::time::sleep(REFRESH).await;
+            }
+        });
         loop {
             tokio::select! {
                 cmd = rx.recv() => match cmd {
@@ -221,10 +249,52 @@ impl Engine {
                         Some(e) => {
                             self.waiting = None;
                             let mut s = self.state.lock().unwrap();
-                            (s.loading, s.playing, s.error) = (false, false, Some(e));
+                            (s.loading, s.playing, s.error, s.note) = (false, false, Some(e), None);
                         }
                     }
                 }
+            }
+            Cmd::Held(id, seconds) => {
+                if self.waiting.as_ref().is_some_and(|(w, _)| *w == id) {
+                    self.state.lock().unwrap().note = Some(format!("YouTube starts this song in about {:.0} s", seconds.ceil()));
+                }
+            }
+            Cmd::SignIn => {
+                if !std::mem::replace(&mut self.state.lock().unwrap().signing_in, true) {
+                    login::open(self.tx.clone());
+                }
+            }
+            Cmd::Cookie(None) => self.state.lock().unwrap().signing_in = false,
+            Cmd::Cookie(Some(cookie)) => {
+                let (api, tx) = (self.api.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    let _ = tx.send(Cmd::SignedIn(api.sign_in(&cookie).await.map(|()| true).map_err(|e| message(&e))));
+                });
+            }
+            Cmd::SignedIn(done) => {
+                let mut s = self.state.lock().unwrap();
+                let was_asked = std::mem::take(&mut s.signing_in);
+                match done {
+                    Ok(signed_in) => {
+                        s.signed_in = signed_in;
+                        log::info!("signed {}", if signed_in { "in" } else { "out" });
+                        // The song that needed it.
+                        let again = (was_asked && s.error.take().is_some() && s.current().is_some()).then_some(s.index);
+                        drop(s);
+                        if let Some(index) = again {
+                            self.go(index);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("signing in: {e}");
+                        s.error = Some(e);
+                    }
+                }
+            }
+            Cmd::SignOut => {
+                self.state.lock().unwrap().signed_in = false;
+                let api = self.api.clone();
+                tokio::spawn(async move { api.sign_out().await });
             }
             Cmd::Cover(url) => self.cover(url),
             Cmd::Fetched(url, image) => {
@@ -280,17 +350,17 @@ impl Engine {
     /// Start song `id` at `at` seconds, now if its stream is known, else once it is.
     fn begin(&mut self, id: String, at: f64) {
         let known = match self.streams.get(&id) {
-            Some((Stream::Ready(url), when)) if when.elapsed() < FRESH => Some(url.clone()),
+            Some((Stream::Ready(source), when)) if when.elapsed() < FRESH => Some(source.clone()),
             _ => None,
         };
         let mut s = self.state.lock().unwrap();
-        s.error = None;
+        (s.error, s.note) = (None, None);
         s.loading = known.is_none();
         drop(s);
         match known {
-            Some(url) => {
+            Some(source) => {
                 self.waiting = None;
-                output::load(self.load, &url, at);
+                output::load(self.load, &source, at);
             }
             None => {
                 self.waiting = Some((id.clone(), at));
@@ -308,7 +378,8 @@ impl Engine {
         self.streams.insert(id.clone(), (Stream::Looking, Instant::now()));
         let (api, tx) = (self.api.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let stream = api.stream(&id).await.map_err(|e| message(&e));
+            let held = |seconds| _ = tx.send(Cmd::Held(id.clone(), seconds));
+            let stream = api.stream(&id, held).await.map_err(|e| message(&e));
             let _ = tx.send(Cmd::Resolved(id, stream));
         });
     }
