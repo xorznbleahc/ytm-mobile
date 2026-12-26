@@ -100,6 +100,10 @@ impl Api {
     /// Where a song plays from: its HLS audio playlist (AAC, in the packed form Apple's
     /// player takes), or the plain AAC file when it has no playlist.
     pub async fn stream(&self, id: &str) -> anyhow::Result<String> {
+        // For `ios/try.sh`: YouTube takes GitHub's servers for bots and gives them no songs.
+        if let Ok(url) = std::env::var("YTM_TEST_STREAM") {
+            return Ok(url);
+        }
         match self.stream_once(id, false).await {
             Err(e) => {
                 log::warn!("stream {id}: {e:#}; trying again");

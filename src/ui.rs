@@ -300,7 +300,7 @@ impl App {
         // `YTM_TEST_QUERY`: the first song found plays by itself.
         if s.queue.is_empty() && !s.results.is_empty() && std::env::var_os("YTM_TEST_QUERY").is_some() {
             player.send(Cmd::Play(s.results.clone(), 0));
-            self.open = std::env::var_os("YTM_TEST_OPEN").is_some();
+            self.open = std::env::var_os("YTM_TEST_OPEN").is_some_and(|v| !v.is_empty());
         }
 
         let track = s.current().cloned();

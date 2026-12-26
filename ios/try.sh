@@ -1,37 +1,48 @@
 #!/bin/sh
-# Runs the app on an iPhone simulator, has it search and play a song, and checks that the
-# song still plays with the app in the background: try.sh <app> <where the pictures go>
+# Runs the app on an iPhone simulator: try.sh <app> <where the pictures go>
+# Checks that a song plays, goes on with the app in the background, and that the next one
+# starts there by itself. The sound is Apple's public test audio, in the same form as
+# YouTube's songs: YouTube gives GitHub's servers none.
 set -eu
 mkdir -p "$2"
 id=dev.ytmmobile.app
+audio=https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/gear0
 phone=$(xcrun simctl list devices available -j | python3 -c '
 import json, sys
 all = json.load(sys.stdin)["devices"]
 phones = [d["udid"] for runtime in sorted(all) if "iOS" in runtime for d in all[runtime] if d["name"].startswith("iPhone")]
 print(phones[-1])')
-xcrun simctl bootstatus "$phone" -b
+shot() { xcrun simctl io "$phone" screenshot "$2/$1.png" 2> /dev/null; }
+
+# start <log> <stream>: search and play, as if tapped.
+start() {
+  SIMCTL_CHILD_YTM_TEST_QUERY="daft punk one more time" SIMCTL_CHILD_YTM_TEST_STREAM="$2" SIMCTL_CHILD_YTM_TEST_OPEN="${3-}" \
+    xcrun simctl launch --terminate-running-process --stderr="$1" "$phone" "$id"
+}
+
+xcrun simctl bootstatus "$phone" -b > /dev/null
 xcrun simctl install "$phone" "$1"
-# Shows the empty screen first.
 xcrun simctl launch "$phone" "$id"
 sleep 8
-xcrun simctl io "$phone" screenshot "$2/1-start.png"
+shot 1-start "$2"
 
-SIMCTL_CHILD_YTM_TEST_QUERY="daft punk one more time" SIMCTL_CHILD_RUST_BACKTRACE=1 \
-  xcrun simctl launch --terminate-running-process --stdout="$PWD/$2/out.txt" --stderr="$PWD/$2/log.txt" "$phone" "$id"
+start "$PWD/$2/playlist.txt" "$audio/prog_index.m3u8" 1
 sleep 25
-xcrun simctl io "$phone" screenshot "$2/2-playing.png"
+shot 2-now-playing "$2"
 # Another app in front: this one goes to the background.
 xcrun simctl launch "$phone" com.apple.Preferences
-sleep 15
-xcrun simctl io "$phone" screenshot "$2/3-background.png"
+sleep 20
 xcrun simctl launch "$phone" "$id"
 sleep 4
-xcrun simctl io "$phone" screenshot "$2/4-back.png"
+shot 3-back "$2"
 
-SIMCTL_CHILD_YTM_TEST_QUERY="daft punk one more time" SIMCTL_CHILD_YTM_TEST_OPEN=1 \
-  xcrun simctl launch --terminate-running-process "$phone" "$id"
-sleep 20
-xcrun simctl io "$phone" screenshot "$2/5-now-playing.png"
+# Ten seconds long, so songs end while in the background.
+start "$PWD/$2/short.txt" "$audio/fileSequence0.aac"
+sleep 15
+shot 4-list "$2"
+xcrun simctl launch "$phone" com.apple.Preferences
+sleep 35
 
-cat "$2/log.txt"
-grep -q "playing in the background" "$2/log.txt"
+grep ytm_mobile "$2/playlist.txt" "$2/short.txt" || true
+grep -q "playing in the background" "$2/playlist.txt"
+test "$(grep -c "starting song .* in the background" "$2/short.txt")" -ge 2

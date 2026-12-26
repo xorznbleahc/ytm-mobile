@@ -43,3 +43,8 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 strip = true
+
+# Its iPhone window counts the whole screen as its size: see the ytm-mobile note in
+# vendor/winit/src/platform_impl/ios/window.rs.
+[patch.crates-io]
+winit = { path = "vendor/winit" }

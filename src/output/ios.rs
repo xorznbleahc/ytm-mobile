@@ -211,6 +211,8 @@ pub fn load(load: u64, url: &str, at: f64) {
                 return;
             };
             let item = AVPlayerItem::playerItemWithURL(&url, mtm);
+            // `ios/try.sh` looks for this line.
+            log::info!("starting song {load}{}", if HIDDEN.load(Relaxed) { " in the background" } else { "" });
             d.failed = false;
             d.player.replaceCurrentItemWithPlayerItem(Some(&item));
             if at > 0.0 {
