@@ -47,7 +47,8 @@ impl App {
         ctx.set_theme(egui::Theme::Dark);
         let player = Player::start(ctx.clone())?;
         // For the automatic check on a simulator (`.github/workflows/ios.yml`).
-        let query = std::env::var("YTM_TEST_QUERY").unwrap_or_default();
+        // On iPhone it's typed on the keyboard instead, by `output/ios.rs`.
+        let query = if cfg!(target_os = "ios") { String::new() } else { std::env::var("YTM_TEST_QUERY").unwrap_or_default() };
         if !query.is_empty() {
             player.send(Cmd::Search(query.clone()));
         }
@@ -121,6 +122,9 @@ impl App {
             .hint_text(egui::RichText::new("Songs and artists").color(DIM))
             .align(Align2::LEFT_CENTER);
         let edit = ui.put(inner, edit);
+        if self.query.is_empty() && s.results.is_empty() && !s.searching && std::env::var_os("YTM_TEST_QUERY").is_some() {
+            edit.request_focus();
+        }
         if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.query.trim().is_empty() {
             self.player.send(Cmd::Search(self.query.trim().to_owned()));
         }

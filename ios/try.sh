@@ -14,7 +14,7 @@ phones = [d["udid"] for runtime in sorted(all) if "iOS" in runtime for d in all[
 print(phones[-1])')
 shot() { xcrun simctl io "$phone" screenshot "$2/$1.png" 2> /dev/null; }
 
-# start <log> <stream>: search and play, as if tapped.
+# start <log> <stream>: type a search on the keyboard, press Return and play what's found.
 start() {
   SIMCTL_CHILD_YTM_TEST_QUERY="daft punk one more time" SIMCTL_CHILD_YTM_TEST_STREAM="$2" SIMCTL_CHILD_YTM_TEST_OPEN="${3-}" \
     xcrun simctl launch --terminate-running-process --stderr="$1" "$phone" "$id"
@@ -27,7 +27,9 @@ sleep 8
 shot 1-start "$2"
 
 start "$PWD/$2/playlist.txt" "$audio/prog_index.m3u8" 1
-sleep 25
+sleep 6
+shot 1-typing "$2"
+sleep 27
 shot 2-now-playing "$2"
 # Another app in front: this one goes to the background.
 xcrun simctl launch "$phone" com.apple.Preferences
@@ -38,11 +40,12 @@ shot 3-back "$2"
 
 # Ten seconds long, so songs end while in the background.
 start "$PWD/$2/short.txt" "$audio/fileSequence0.aac"
-sleep 15
+sleep 23
 shot 4-list "$2"
 xcrun simctl launch "$phone" com.apple.Preferences
 sleep 35
 
 grep ytm_mobile "$2/playlist.txt" "$2/short.txt" || true
+grep -q "keyboard up" "$2/playlist.txt"
 grep -q "playing in the background" "$2/playlist.txt"
 test "$(grep -c "starting song .* in the background" "$2/short.txt")" -ge 2

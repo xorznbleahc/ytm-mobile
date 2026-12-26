@@ -563,7 +563,11 @@ impl WinitView {
                                 state,
                                 location: KeyLocation::Standard,
                                 repeat: false,
-                                logical_key: Key::Character(text.clone()),
+                                // ytm-mobile: the Return key comes as text, too.
+                                logical_key: match c {
+                                    '\n' | '\r' => Key::Named(NamedKey::Enter),
+                                    _ => Key::Character(text.clone()),
+                                },
                                 physical_key: PhysicalKey::Unidentified(
                                     NativeKeyCode::Unidentified,
                                 ),

@@ -18,7 +18,7 @@ use objc2_core_foundation::CGSize;
 use objc2_core_media::CMTime;
 use objc2_foundation::{NSData, NSMutableDictionary, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSString, NSURL};
 use objc2_media_player::*;
-use objc2_ui_kit::{UIApplicationDidEnterBackgroundNotification, UIApplicationWillEnterForegroundNotification, UIImage};
+use objc2_ui_kit::{UIApplication, UIApplicationDidEnterBackgroundNotification, UIApplicationWillEnterForegroundNotification, UIImage};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::Snapshot;
@@ -60,6 +60,9 @@ fn on_deck(f: impl FnOnce(&mut Deck, MainThreadMarker) + Send + 'static) {
 /// Called from `main`'s thread, once.
 pub fn init(tx: UnboundedSender<Cmd>, ctx: egui::Context) {
     let mtm = MainThreadMarker::new().expect("started on the main thread");
+    if let Ok(query) = std::env::var("YTM_TEST_QUERY") {
+        type_in(query);
+    }
     // SAFETY: plain calls on the main thread, with the types Apple documents.
     unsafe {
         let session = AVAudioSession::sharedInstance();
@@ -94,6 +97,30 @@ pub fn init(tx: UnboundedSender<Cmd>, ctx: egui::Context) {
             _ = tx.send(Cmd::Seek(e.positionTime()));
         });
     }
+}
+
+/// For `ios/try.sh`: types `text`, then Return, the way the iPhone's keyboard does.
+fn type_in(text: String) {
+    std::thread::spawn(move || {
+        for (wait, text) in [(4, text), (4, "\n".into())] {
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+            DispatchQueue::main().exec_async(move || {
+                let Some(mtm) = MainThreadMarker::new() else { return };
+                // SAFETY: on the main thread; winit's view takes `insertText:`.
+                unsafe {
+                    let app = UIApplication::sharedApplication(mtm);
+                    let window: Option<Retained<AnyObject>> = msg_send![&app, keyWindow];
+                    let Some(window) = window else { return log::error!("no window to type in") };
+                    let controller: Option<Retained<AnyObject>> = msg_send![&window, rootViewController];
+                    let Some(controller) = controller else { return log::error!("no screen to type in") };
+                    let view: Retained<AnyObject> = msg_send![&controller, view];
+                    let keyboard: bool = msg_send![&view, isFirstResponder];
+                    log::info!("typing {text:?}, keyboard {}", if keyboard { "up" } else { "down" });
+                    let _: () = msg_send![&view, insertText: &*NSString::from_str(&text)];
+                }
+            });
+        }
+    });
 }
 
 /// SAFETY: `name` must be a notification's name.
