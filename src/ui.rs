@@ -4,9 +4,11 @@
 // Taken whole from Aeri, with parts only its themes use.
 #[allow(dead_code)]
 mod karaoke;
+mod options;
 mod parts;
 #[allow(dead_code)]
 mod style;
+mod vector;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,7 +20,7 @@ use crate::art;
 use crate::lyrics::{Lyrics, Provider, Sync};
 use crate::pages::{Browse, Card, Chip, EXPLORE, HOME, Items, Kind, LIBRARY, Link, Page, Rating, Shelf, Target};
 use crate::player::{Cmd, Player, Repeat, State, THUMB_PX};
-use crate::settings::{self, Settings, ACCENT, BACKDROP, BRIGHTNESS, DELAY, FONT, GLOW, HIGHLIGHT, LATIN, NETEASE, SIZE, THEMES, TRANSLATION, WAVE, WEIGHT};
+use crate::settings::{self, Settings, BACKDROP, BRIGHTNESS, DIM_BRIGHT, DISLIKE, DRIFT, EXTRA_SIZE, FONT, GLOW, HIDE_COVERS, HIGHLIGHT, LATIN, LYRICS_FONT, SIZE, SPEED, START, TIME_LEFT, TRANSLATION, WAVE, WEIGHT};
 use crate::shader::{Background, Params};
 use crate::translate::Extras;
 use crate::yt::{Track, sized};
@@ -48,8 +50,6 @@ const SONGS: usize = 5;
 /// How long the background takes to turn into the next song's.
 const FADE: f64 = 1.2;
 const TEXTURES_KEPT: usize = 150;
-/// Settings opens over a tab as its pages do.
-const SETTINGS: &str = "settings";
 /// What Now Playing shows over its controls.
 #[derive(Clone, Copy, PartialEq)]
 enum View {
@@ -107,8 +107,14 @@ pub struct App {
     picked: HashMap<String, Provider>,
     /// The finger on the screen moves sideways, or up and down; unknown until it moved.
     sideways: Option<bool>,
-    /// "Sign out" was tapped once: the second tap does it.
-    sure: bool,
+    /// What was tapped once and can't be taken back, such as "Sign out": the second tap does it.
+    sure: Option<&'static str>,
+    /// How importing settings went.
+    said: Option<&'static str>,
+    /// What Settings is searched for.
+    wanted: String,
+    /// Now Playing's menu is up.
+    menu: bool,
     /// Where the finger holds the progress bar, 0 to 1.
     seeking: Option<f32>,
 }
@@ -116,9 +122,9 @@ pub struct App {
 impl App {
     pub fn new(ctx: &egui::Context, gpu: Option<&eframe::egui_wgpu::RenderState>) -> anyhow::Result<Self> {
         let settings = Settings::load();
-        fonts(ctx, settings.get(FONT));
+        fonts(ctx, &settings);
         ctx.set_theme(egui::Theme::Dark);
-        let player = Player::start(ctx.clone())?;
+        let player = Player::start(ctx.clone(), settings.clone())?;
         // For the automatic check on a simulator (`.github/workflows/ios.yml`).
         // On iPhone it's typed on the keyboard instead, by `output/ios.rs`.
         let test = std::env::var("YTM_TEST_QUERY").ok();
@@ -128,7 +134,7 @@ impl App {
         }
         Ok(Self {
             player,
-            tab: if test.is_some() { Tab::Search } else { Tab::Home },
+            tab: if test.is_some() { Tab::Search } else { [Tab::Home, Tab::Search, Tab::Library][settings.get(START)] },
             opened: Default::default(),
             home: Browse::new(HOME),
             library: 0,
@@ -153,7 +159,10 @@ impl App {
             clock: Default::default(),
             picked: Default::default(),
             sideways: None,
-            sure: false,
+            sure: None,
+            said: None,
+            wanted: String::new(),
+            menu: false,
             seeking: None,
         })
     }
@@ -189,6 +198,7 @@ impl App {
         if !ui.is_rect_visible(rect) {
             return;
         }
+        let url = url.filter(|_| !self.settings.on(HIDE_COVERS));
         let large = url.and_then(|u| self.texture(ui.ctx(), s, &sized(u, px)));
         let t = large.or_else(|| url.filter(|_| small).and_then(|u| self.texture(ui.ctx(), s, &sized(u, THUMB_PX))));
         let Some(t) = t else {
@@ -207,19 +217,23 @@ impl App {
     /// Take in the playing song's cover, and move the background on.
     fn tune(&mut self, ctx: &egui::Context, s: &State) {
         let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.min(0.1)));
-        if let Some((url, art)) = s.art.as_ref().filter(|(url, _)| *url != self.shown) {
+        if let Some((url, art)) = s.art.as_ref().filter(|(url, _)| *url != self.shown && !self.settings.on(HIDE_COVERS)) {
             if let Some(b) = &self.background {
                 b.set_art(art.clone(), self.fade(now));
             }
             self.brightness = [self.brightness[1], art.brightness];
             (self.shown, self.since, self.cover_accent) = (url.clone(), now, art.accent);
         }
+        if self.settings.on(HIDE_COVERS) {
+            self.cover_accent = RED;
+            self.shown.clear();
+        }
         self.accent = self.settings.accent().unwrap_or(self.cover_accent);
         if self.heard.0 != s.position {
             self.heard = (s.position, now);
         }
         if s.playing && self.settings.get(BACKDROP) == 0 {
-            self.drift += f64::from(dt);
+            self.drift += f64::from(dt) * settings::DRIFTS[self.settings.get(DRIFT)];
         }
         if s.playing || self.fade(now) < 1.0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
@@ -235,12 +249,12 @@ impl App {
     fn backdrop(&self, ui: &Ui, screen: Rect, clip: Rect, now_playing: bool) {
         let painter = ui.painter().with_clip_rect(clip);
         painter.rect_filled(screen, 0, BACKGROUND);
-        if self.settings.get(BACKDROP) == 2 {
+        if self.settings.get(BACKDROP) == 2 || self.settings.on(HIDE_COVERS) {
             return gradient(&painter, screen, self.accent.gamma_multiply(if now_playing { 0.28 } else { 0.14 }), Color32::TRANSPARENT);
         }
         let Some(b) = &self.background else { return };
         let level = if now_playing { 0.6 } else { 0.5 } * [0.6, 1.0, 1.4][self.settings.get(BRIGHTNESS)];
-        let [dim_prev, dim] = self.brightness.map(|b| level * art::readable_dim(b * level * 0.665));
+        let [dim_prev, dim] = self.brightness.map(|b| level * if self.settings.on(DIM_BRIGHT) { art::readable_dim(b * level * 0.665) } else { 1.0 });
         let (intensity, saturation, scale) = if now_playing { (1.0, 1.5, 1.2) } else { (0.9, 1.35, 1.12) };
         let blend = self.fade(ui.input(|i| i.time));
         b.paint(&painter, screen, Params { time: self.drift as f32, blend, intensity, saturation, dim, dim_prev, scale, contrast: 1.0, dither: 0.006, rotate: 0.0, alpha: 1.0 });
@@ -380,7 +394,7 @@ impl App {
                 if icons {
                     let at = rect.center_top() + vec2(0.0, 27.0);
                     match &*link.page.id {
-                        "FEmusic_charts" => {
+                        crate::pages::CHARTS => {
                             for (x, high) in [(-7.0, 8.0), (0.0, 18.0), (7.0, 13.0)] {
                                 ui.painter().rect_filled(Rect::from_min_max(at + vec2(x - 1.5, 9.0 - high), at + vec2(x + 1.5, 9.0)), 1.5, TEXT);
                             }
@@ -549,13 +563,16 @@ impl App {
             let (_, rect) = ui.allocate_space(vec2(width, TOP - 8.0));
             return line(ui, rect.left_center() + vec2(54.0, 0.0), width - 54.0 - MARGIN, &page.title, bold(22.0), TEXT);
         }
+        let mut hide = (false, DIM);
         let mut y = if page.kind == Kind::Artist {
             let banner = Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(width, width * 0.62));
             self.cover(ui, s, page.cover.as_deref(), BANNER_PX, true, banner, 0);
             let name = wrapped(ui, width - 2.0 * MARGIN, 2, &page.title, bold(32.0), TEXT);
             gradient(ui.painter(), banner.with_min_y(banner.center().y), Color32::TRANSPARENT, shade(0.65));
             ui.painter().galley(banner.left_bottom() + vec2(MARGIN, -12.0 - name.size().y), name, TEXT);
-            line(ui, pos2(ui.max_rect().left() + MARGIN, banner.bottom() + 20.0), width - 2.0 * MARGIN, &page.subtitle, regular(14.0), DIM);
+            line(ui, pos2(ui.max_rect().left() + MARGIN, banner.bottom() + 20.0), width - 2.0 * MARGIN - 90.0, &page.subtitle, regular(14.0), DIM);
+            hide = tap(ui, Rect::from_min_max(pos2(banner.right() - 120.0, banner.bottom()), banner.right_bottom() + vec2(0.0, 40.0)), "hide", "Hide artist", DIM);
+            ui.painter().text(pos2(banner.right() - MARGIN, banner.bottom() + 20.0), Align2::RIGHT_CENTER, "Hide artist", semibold(14.0), hide.1);
             banner.bottom() + 32.0
         } else {
             let side = (width * 0.56).min(260.0);
@@ -577,6 +594,13 @@ impl App {
             y += 70.0;
         }
         ui.allocate_space(vec2(width, y - top));
+        // The page's own ID is the artist's.
+        if hide.0
+            && let Some(browse) = self.opened[self.tab as usize].pop()
+        {
+            self.settings.hidden_artists.push((browse.id, page.title.clone()));
+            self.apply();
+        }
     }
 
     fn home(&mut self, ui: &mut Ui, s: &mut State, area: Rect) {
@@ -625,128 +649,8 @@ impl App {
     /// Opens Settings, from a page's top right.
     fn gear(&mut self, ui: &Ui, area: Rect) {
         if button(ui, pos2(area.right() - MARGIN - 12.0, area.top() + TOP / 2.0), GEAR, 22.0, TEXT, "Settings") {
-            self.opened[self.tab as usize].push(Browse::new(SETTINGS));
-        }
-    }
-
-    fn settings(&mut self, ui: &mut Ui, s: &mut State, area: Rect) {
-        // Beside the back button.
-        line(ui, area.left_top() + vec2(54.0, 24.0), 200.0, "Settings", bold(22.0), TEXT);
-        self.scroll(ui, area.with_min_y(area.top() + TOP - 8.0), SETTINGS, |app, ui| {
-            Self::heading(ui, None, "Account");
-            let (_, row) = ui.allocate_space(vec2(ui.available_width(), 48.0));
-            let state = if s.signed_in { "Signed in" } else { "Not signed in" };
-            ui.painter().text(row.left_center() + vec2(MARGIN, 0.0), Align2::LEFT_CENTER, state, regular(15.0), DIM);
-            app.account(ui, s, pos2(row.right() - MARGIN, row.center().y));
-            // A sign-in that failed.
-            if let Some(e) = s.error.as_ref().filter(|_| s.current().is_none()) {
-                let text = wrapped(ui, row.width() - 2.0 * MARGIN, 4, e, regular(13.0), ERROR);
-                let (_, under) = ui.allocate_space(vec2(row.width(), text.size().y + 8.0));
-                ui.painter().galley(under.min + vec2(MARGIN, 0.0), text, ERROR);
-            }
-
-            Self::heading(ui, None, "Theme");
-            let on = THEMES.iter().position(|(_, accent, backdrop)| app.settings.get(ACCENT) == *accent && app.settings.get(BACKDROP) == *backdrop);
-            let looks = Self::option(ui, "Look");
-            if let Some(i) = segments(ui, looks, "Look", &THEMES.map(|(name, ..)| name), on) {
-                app.settings.set(ACCENT, THEMES[i].1);
-                app.settings.set(BACKDROP, THEMES[i].2);
-            }
-            app.accents(ui);
-            app.choice(ui, BACKDROP);
-            // A plain one has no picture to dim.
-            if app.settings.get(BACKDROP) != 2 {
-                app.choice(ui, BRIGHTNESS);
-            }
-            if app.choice(ui, FONT) {
-                fonts(ui.ctx(), app.settings.get(FONT));
-            }
-
-            Self::heading(ui, None, "Lyrics");
-            app.choice(ui, HIGHLIGHT);
-            app.choice(ui, SIZE);
-            app.choice(ui, WEIGHT);
-            if app.settings.get(HIGHLIGHT) != 2 {
-                for setting in [WAVE, GLOW, DELAY] {
-                    app.choice(ui, setting);
-                }
-            }
-            app.choice(ui, TRANSLATION);
-            app.choice(ui, LATIN);
-            if app.choice(ui, NETEASE) {
-                // They're looked up again, now with it or without.
-                s.lyrics.clear();
-            }
-        });
-    }
-
-    /// A setting's title, and the room under it for its options.
-    fn option(ui: &mut Ui, title: &str) -> Rect {
-        let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 84.0));
-        line(ui, rect.left_top() + vec2(MARGIN, 12.0), rect.width() - 2.0 * MARGIN, title, semibold(14.0), DIM);
-        Rect::from_min_size(rect.min + vec2(MARGIN, 26.0), vec2(rect.width() - 2.0 * MARGIN, TOUCH))
-    }
-
-    /// Whether another option was chosen.
-    fn choice(&mut self, ui: &mut Ui, setting: usize) -> bool {
-        let settings::Setting { title, options, .. } = settings::ALL[setting];
-        let rect = Self::option(ui, title);
-        let chosen = self.settings.get(setting);
-        let tapped = if options.len() > 5 {
-            // Too many to fit side by side: a row that swipes.
-            let chips: Vec<Chip> = options.iter().enumerate().map(|(i, o)| Chip { title: (*o).into(), selected: i == chosen, page: Browse::new(i.to_string()) }).collect();
-            let mut row = ui.new_child(UiBuilder::new().max_rect(rect.expand2(vec2(MARGIN, 0.0))).id_salt(title));
-            self.chips(&mut row, &chips).and_then(|page| page.id.parse().ok())
-        } else {
-            segments(ui, rect, title, options, Some(chosen))
-        };
-        if let Some(i) = tapped {
-            self.settings.set(setting, i);
-        }
-        tapped.is_some()
-    }
-
-    fn accents(&mut self, ui: &mut Ui) {
-        let settings::Setting { title, options, .. } = settings::ALL[ACCENT];
-        let rect = Self::option(ui, title);
-        let step = rect.width() / options.len() as f32;
-        for (i, option) in options.iter().enumerate() {
-            let at = pos2(rect.left() + step * (i as f32 + 0.5), rect.center().y);
-            let color = i.checked_sub(1).map_or(self.cover_accent, |i| settings::ACCENTS[i]);
-            let (clicked, fill) = tap(ui, Rect::from_center_size(at, vec2(step, TOUCH)), title, option, color);
-            ui.painter().circle_filled(at, 14.0, fill);
-            if i == 0 {
-                ui.painter().text(at, Align2::CENTER_CENTER, DISC, icon(16.0), BACKGROUND);
-            }
-            if self.settings.get(ACCENT) == i {
-                ui.painter().circle_stroke(at, 18.5, egui::Stroke::new(2.0, TEXT));
-            }
-            if clicked {
-                self.settings.set(ACCENT, i);
-            }
-        }
-    }
-
-    /// "Sign in" or "Sign out", its right middle at `at`.
-    fn account(&mut self, ui: &Ui, s: &State, at: Pos2) {
-        let label = match (s.signing_in, s.signed_in, self.sure) {
-            (true, ..) => "Signing in…",
-            (_, false, _) => "Sign in",
-            (_, true, false) => "Sign out",
-            (_, true, true) => "Really sign out?",
-        };
-        let width = ui.painter().layout_no_wrap(label.to_owned(), semibold(15.0), TEXT).size().x + 56.0;
-        let (clicked, _) = pill(ui, at - vec2(width, 0.0), width, Some(PERSON), label, glass(0.09), TEXT);
-        if clicked && !s.signing_in {
-            match (s.signed_in, self.sure) {
-                (false, _) => self.player.send(Cmd::SignIn),
-                (true, false) => return self.sure = true,
-                (true, true) => self.player.send(Cmd::SignOut),
-            }
-        }
-        // Any other tap takes it back.
-        if ui.input(|i| i.pointer.any_click()) {
-            self.sure = false;
+            self.wanted.clear();
+            self.opened[self.tab as usize].push(Browse::new(options::SETTINGS));
         }
     }
 
@@ -925,6 +829,9 @@ impl App {
         if button(ui, area.left_top() + vec2(MARGIN + 12.0, 28.0), DOWN, 26.0, TEXT, "Close") {
             self.open = false;
         }
+        if button(ui, area.right_top() + vec2(-MARGIN - 12.0, 28.0), MORE, 22.0, TEXT, "More") {
+            self.menu = true;
+        }
         let title = match self.view {
             View::Cover => "Now playing",
             View::Queue => "Up next",
@@ -942,7 +849,7 @@ impl App {
         let side = width.min(area.height() - TOP - CONTROLS).max(80.0);
         let cover = Rect::from_center_size(pos2(area.center().x, area.top() + TOP + side / 2.0 + 8.0), Vec2::splat(side));
         let top = if self.view == View::Cover { cover.bottom() } else { area.bottom() - CONTROLS_LOW } - area.top();
-        let top = area.top() + ui.ctx().animate_value_with_time(Id::unique("controls"), top, 0.2);
+        let top = area.top() + ui.ctx().animate_value_with_time(Id::unique("controls"), top, self.settings.motion(0.2));
         let list = Rect::from_x_y_ranges(area.x_range(), area.top() + TOP..=top + 12.0);
         self.settled = std::mem::replace(&mut self.list, list) == list;
         match self.view {
@@ -988,14 +895,48 @@ impl App {
             ui.painter().galley(pos2(left, y + 44.0), text, color);
         }
         self.actions(ui, s, Rect::from_center_size(pos2(center, area.bottom() - 34.0), vec2(width, 50.0)));
+        if self.menu {
+            self.song_menu(ui, track, screen, area.right_top() + vec2(-MARGIN, 50.0));
+        }
+    }
+
+    /// What else there is to do with the playing song, its right top at `at`.
+    fn song_menu(&mut self, ui: &Ui, track: &Track, screen: Rect, at: Pos2) {
+        // Tapped anywhere else, it closes.
+        let (away, _) = tap(ui, screen, "away", "Close menu", TEXT);
+        let mut rows = vec![("Hide this song".to_owned(), None)];
+        rows.extend(track.artist_id.clone().map(|id| (format!("Hide {}", first_artist(&track.artists)), Some(id))));
+        let width = 260.0;
+        let rect = Rect::from_min_size(at - vec2(width, 0.0), vec2(width, 48.0 * rows.len() as f32 + 46.0));
+        shadow(ui, rect);
+        ui.painter().rect_filled(rect, 14, Color32::from_rgb(0x2a, 0x26, 0x2e));
+        for (i, (label, artist)) in rows.into_iter().enumerate() {
+            let row = Rect::from_min_size(rect.min + vec2(0.0, 48.0 * i as f32), vec2(width, 48.0));
+            let (clicked, color) = tap(ui, row, "menu", &label, TEXT);
+            line(ui, row.left_center() + vec2(MARGIN, 0.0), width - 2.0 * MARGIN, &label, semibold(15.0), color);
+            if clicked {
+                match artist {
+                    Some(id) => self.settings.hidden_artists.push((id, first_artist(&track.artists).to_owned())),
+                    None => self.settings.hidden_songs.push((track.id.clone(), format!("{}, {}", track.title, track.artists))),
+                }
+                self.apply();
+            }
+            self.menu &= !clicked;
+        }
+        let note = wrapped(ui, width - 2.0 * MARGIN, 2, "Settings, Content & ratings, shows them again.", regular(12.5), DIM);
+        ui.painter().galley(pos2(rect.left() + MARGIN, rect.bottom() - 42.0), note, DIM);
+        self.menu &= !away;
     }
 
     /// The row at the bottom, where a thumb reaches: rate, radio, lyrics, up next.
     fn actions(&mut self, ui: &Ui, s: &State, row: Rect) {
-        let rate = row.with_max_x(row.left() + 108.0);
+        let both = self.settings.on(DISLIKE);
+        let rate = row.with_max_x(row.left() + if both { 108.0 } else { 54.0 });
         ui.painter().rect_filled(rate, 16, glass(0.12));
-        ui.painter().vline(rate.center().x, rate.shrink(14.0).y_range(), egui::Stroke::new(1.0, glass(0.25)));
-        for (x, glyph, rating, label) in [(27.0, THUMB_UP, Rating::Like, "Like"), (81.0, THUMB_DOWN, Rating::Dislike, "Dislike")] {
+        if both {
+            ui.painter().vline(rate.center().x, rate.shrink(14.0).y_range(), egui::Stroke::new(1.0, glass(0.25)));
+        }
+        for (x, glyph, rating, label) in [(27.0, THUMB_UP, Rating::Like, "Like"), (81.0, THUMB_DOWN, Rating::Dislike, "Dislike")].into_iter().take(1 + usize::from(both)) {
             let color = if s.rating() == rating { self.accent } else { TEXT };
             if button(ui, pos2(rate.left() + x, row.center().y), glyph, 19.0, color, label) {
                 self.player.send(Cmd::Rate(rating));
@@ -1045,7 +986,8 @@ impl App {
         ui.painter().circle_filled(pos2(x, groove.center().y), if held { 9.0 } else { 6.0 }, Color32::WHITE);
         let y = bar.center().y + 20.0;
         ui.painter().text(pos2(bar.left(), y), Align2::LEFT_CENTER, clock(part * s.length), regular(13.0), DIM);
-        ui.painter().text(pos2(bar.right(), y), Align2::RIGHT_CENTER, clock(s.length), regular(13.0), DIM);
+        let end = if self.settings.on(TIME_LEFT) { format!("-{}", clock((1.0 - part) * s.length)) } else { clock(s.length) };
+        ui.painter().text(pos2(bar.right(), y), Align2::RIGHT_CENTER, end, regular(13.0), DIM);
     }
 
     /// Which of a song's lyrics show: the ones picked, else the first.
@@ -1079,7 +1021,7 @@ impl App {
 
     /// The playing song's words as they're sung; a tapped line is played from.
     fn lyrics(&mut self, ui: &mut Ui, s: &mut State, track: &Track, area: Rect) {
-        let look_up = Cmd::Lyrics(track.clone(), s.length, self.settings.get(NETEASE) == 1);
+        let look_up = Cmd::Lyrics(track.clone(), s.length);
         let sources = match s.lyrics.get(&track.id) {
             // Its length tells it from other versions.
             None if s.length == 0.0 && s.loading => return self.spinner(ui, area.center()),
@@ -1105,8 +1047,10 @@ impl App {
             self.note(ui, area, "No lyrics for this song.", DIM);
             return;
         };
-        let target = self.settings.get(TRANSLATION).checked_sub(1).map(|i| settings::LANGUAGES[i]);
-        let latin = self.settings.get(LATIN);
+        // Some languages are read as they are.
+        let as_is = |list: &[String]| lyrics.language.as_ref().is_some_and(|l| list.contains(&l.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase()));
+        let target = self.settings.get(TRANSLATION).checked_sub(1).map(|i| settings::LANGUAGES[i]).filter(|_| !as_is(&self.settings.no_translation));
+        let latin = if as_is(&self.settings.no_latin) { 0 } else { self.settings.get(LATIN) };
         let extras = self.extras(s, track, lyrics, target, latin > 0);
         let under = Under::new(lyrics, extras.as_deref(), target, latin > 0);
         if lyrics.sync == Sync::None || self.settings.get(HIGHLIGHT) == 2 {
@@ -1134,18 +1078,20 @@ impl App {
     fn sung(&mut self, ui: &mut Ui, s: &mut State, track: &Track, lyrics: &Lyrics, under: Under, instead: bool, area: Rect) {
         use std::hash::{Hash, Hasher};
         let now = ui.input(|i| i.time);
+        let speed = f64::from(settings::SPEEDS[self.settings.get(SPEED)]);
         // The player gives the position a few times a second; in between it runs on.
-        let position = s.position + if s.playing { (now - self.heard.1).min(0.5) } else { 0.0 };
-        let delay = settings::DELAYS[self.settings.get(DELAY)];
-        let t = self.clock.tick(position, s.playing, now) - delay;
-        let on = |setting| self.settings.get(setting) == 1;
+        let position = s.position + if s.playing { (now - self.heard.1).min(0.5) * speed } else { 0.0 };
+        let delay = self.settings.delay();
+        let t = self.clock.tick(position, s.playing.then_some(speed), now) - delay;
+        let on = |setting| self.settings.on(setting);
         let style = style::look(self.settings.get(HIGHLIGHT) == 0, on(WAVE), on(GLOW));
         let mut h = std::hash::DefaultHasher::new();
-        (&track.id, lyrics.provider, self.settings.get(FONT), instead, std::ptr::from_ref(style) as usize).hash(&mut h);
+        (&track.id, lyrics.provider, self.settings.get(FONT), self.settings.get(LYRICS_FONT), instead, std::ptr::from_ref(style) as usize).hash(&mut h);
         (under.latin.iter().map(|l| l.map(|l| l.text())).collect::<Vec<_>>(), &under.translated).hash(&mut h);
         let own = karaoke::Own {
             size: Some([23.0, 28.0, 34.0][self.settings.get(SIZE)]),
             weight: Some([style::Weight::Regular, style::Weight::Semibold, style::Weight::Bold][self.settings.get(WEIGHT)]),
+            deco_scale: self.extra_size(),
             ..Default::default()
         };
         let frame = karaoke::Frame {
@@ -1184,17 +1130,22 @@ impl App {
         }
     }
 
+    /// Of the translation and the Latin letters, over their usual size.
+    fn extra_size(&self) -> f32 {
+        [0.85, 1.0, 1.2][self.settings.get(EXTRA_SIZE)]
+    }
+
     /// Lyrics as text to scroll.
     fn plain(&mut self, ui: &mut Ui, track: &Track, lyrics: &Lyrics, under: &Under, instead: bool, area: Rect) {
         let size = [21.0, 26.0, 32.0][self.settings.get(SIZE)];
-        let font = [regular, semibold, bold][self.settings.get(WEIGHT)];
-        self.scroll(ui, area, ("lyrics", &track.id), |_, ui| {
+        let font = ["lyrics regular", "lyrics semibold", "lyrics bold"][self.settings.get(WEIGHT)];
+        self.scroll(ui, area, ("lyrics", &track.id), |app, ui| {
             ui.add_space(8.0);
             for (i, l) in lyrics.lines.iter().enumerate().filter(|(_, l)| !l.instrumental) {
                 let latin = under.latin[i].map(|l| l.text());
                 let (text, latin) = if instead { (latin.unwrap_or(&l.text), None) } else { (l.text.as_str(), latin) };
-                let small = |t| (t, regular(size * 0.62), DIM);
-                for (text, font, color) in [Some((text, font(size), TEXT.gamma_multiply(0.92))), latin.map(small), under.translated[i].map(small)].into_iter().flatten() {
+                let small = |t| (t, regular(size * 0.62 * app.extra_size()), DIM);
+                for (text, font, color) in [Some((text, named(size, font), TEXT.gamma_multiply(0.92))), latin.map(small), under.translated[i].map(small)].into_iter().flatten() {
                     let mut job = crate::bidi::job(text, font, color);
                     job.wrap.max_width = ui.available_width() - 48.0;
                     let text = ui.painter().layout_job(job);
@@ -1228,6 +1179,10 @@ impl App {
 }
 
 const FIELD_ID: &str = "search field";
+
+fn first_artist(artists: &str) -> &str {
+    artists.split([',', '&']).next().unwrap_or_default().trim()
+}
 
 /// A label in the middle of a button's height, clear of the stripe at its left.
 fn line_in(ui: &Ui, rect: Rect, text: &str) {
@@ -1275,7 +1230,7 @@ impl App {
         let track = s.current().cloned();
         let now = track.as_ref().map(|t| t.id.clone());
         self.now = now;
-        let up = ctx.animate_bool_with_time_and_easing(Id::unique("open"), self.open && track.is_some(), 0.28, egui::emath::easing::cubic_out);
+        let up = ctx.animate_bool_with_time_and_easing(Id::unique("open"), self.open && track.is_some(), self.settings.motion(0.28), egui::emath::easing::cubic_out);
         if up < 1.0 {
             self.backdrop(ui, screen, screen, false);
             ui.add_enabled_ui(!self.open, |ui| self.under(ui, &mut s, track.as_ref(), screen, area, moved));
@@ -1297,8 +1252,8 @@ impl App {
         let opened = &mut self.opened[self.tab as usize];
         if let Some(page) = opened.last().cloned() {
             let back = pos2(content.left() + 24.0, content.top() + 24.0);
-            if page.id == SETTINGS {
-                self.settings(ui, s, content);
+            if page.id.starts_with(options::SETTINGS) {
+                self.settings(ui, s, &page.id, content);
             } else {
                 self.page(ui, s, &page, content);
             }
@@ -1357,8 +1312,10 @@ struct Clock {
 }
 
 impl Clock {
-    fn tick(&mut self, position: f64, playing: bool, now: f64) -> f64 {
-        let dt = (now - self.at).max(0.0);
+    /// `speed`: how fast the song plays, when it does.
+    fn tick(&mut self, position: f64, speed: Option<f64>, now: f64) -> f64 {
+        let playing = speed.is_some();
+        let dt = (now - self.at).max(0.0) * speed.unwrap_or(1.0);
         let runs = self.shown + dt;
         let off = position - runs;
         self.shown = if playing && self.playing && off.abs() < 0.25 {
@@ -1543,30 +1500,84 @@ mod tests {
     #[test]
     fn the_clock_never_steps_back() {
         let mut c = Clock::default();
-        assert_eq!(c.tick(10.0, true, 1.0), 10.0);
-        let next = c.tick(10.05, true, 1.1);
+        assert_eq!(c.tick(10.0, Some(1.0), 1.0), 10.0);
+        let next = c.tick(10.05, Some(1.0), 1.1);
         assert!(next > 10.05 && next <= 10.1, "{next}");
-        assert!(c.tick(9.95, true, 1.1) >= next);
-        assert_eq!(c.tick(50.0, true, 1.2), 50.0);
-        assert_eq!(c.tick(49.9, false, 1.3), 49.9);
+        assert!(c.tick(9.95, Some(1.0), 1.1) >= next);
+        assert_eq!(c.tick(50.0, Some(1.0), 1.2), 50.0);
+        // Twice as fast, it runs on twice as far.
+        let fast = c.tick(50.2, Some(2.0), 1.3);
+        assert!((fast - 50.2).abs() < 1e-6, "{fast}");
+        assert_eq!(c.tick(49.9, None, 1.3), 49.9);
     }
 
     #[test]
     fn settings_change_the_look() {
         let mut phone = Phone::new();
         phone.tap(pos2(393.0 - MARGIN - 12.0, TOP / 2.0));
-        assert_eq!(phone.app.opened[0].last(), Some(&Browse::new(SETTINGS)));
-        // "Classic", the right half under Look.
-        let look = TOP - 8.0 + HEADING + 48.0 + HEADING + 26.0 + 20.0;
+        assert_eq!(phone.app.opened[0].last(), Some(&Browse::new(options::SETTINGS)));
+        // Themes, the first under Look: past the search field and Listening's four.
+        phone.tap(pos2(150.0, 102.0 + 42.0 + 4.0 * 54.0 + 42.0 + 27.0));
+        assert_eq!(phone.app.opened[0].len(), 2);
+        // "Classic", the right half of the first row.
+        let look = TOP + 94.0;
         phone.tap(pos2(300.0, look));
         assert!(phone.app.settings.get(BACKDROP) == 2 && phone.app.accent == settings::ACCENTS[0]);
         phone.tap(pos2(100.0, look));
         assert!(phone.app.settings.get(BACKDROP) == 0 && phone.app.settings.accent().is_none());
-        // The font, while there's a brightness over it.
-        phone.tap(pos2(196.0, look + 84.0 * 4.0));
-        assert_eq!(phone.app.settings.get(FONT), 1);
+        phone.tap(pos2(24.0, 24.0));
+        // Playback, the first category, and its first switch.
+        phone.tap(pos2(150.0, 102.0 + 42.0 + 27.0));
+        assert!(phone.app.settings.on(settings::AUTOPLAY));
+        phone.tap(pos2(150.0, TOP + 30.0));
+        assert!(!phone.app.settings.on(settings::AUTOPLAY));
+        phone.tap(pos2(24.0, 24.0));
+        // Found by its name, it's the same switch: under a heading.
+        phone.tap(pos2(150.0, 75.0));
+        phone.frame(vec![egui::Event::Text("autoplay similar".into())]);
+        assert_eq!(phone.app.wanted, "autoplay similar");
+        phone.tap(pos2(150.0, 102.0 + 42.0 + 30.0));
+        assert!(phone.app.settings.on(settings::AUTOPLAY));
         phone.tap(pos2(24.0, 24.0));
         assert!(phone.app.opened[0].is_empty());
+    }
+
+    /// Every page of Settings draws, whatever is set.
+    #[test]
+    fn every_page_of_settings_opens() {
+        let mut phone = Phone::new();
+        phone.app.player.state().signed_in = true;
+        phone.app.settings.hidden_artists.push(("UC1".into(), "Someone".into()));
+        for on in [0, 1] {
+            for (i, s) in settings::ALL.iter().enumerate() {
+                phone.app.settings.set(i, on.min(s.options.len() - 1));
+            }
+            for title in ["Playback", "Sound", "Lyrics", "Content & ratings", "Themes", "Appearance", "Account", "General", "Advanced", "About", ": listening history"] {
+                phone.app.opened[0] = vec![Browse::new(format!("{}{title}", options::SETTINGS))];
+                phone.frame(vec![]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_playing_songs_menu_hides_it() {
+        let mut phone = Phone::new();
+        phone.app.player.send(Cmd::Play(vec![song("one"), song("two")], 0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        phone.app.open = true;
+        for _ in 0..30 {
+            phone.frame(vec![]);
+        }
+        let more = pos2(393.0 - MARGIN - 12.0, 28.0);
+        phone.tap(more);
+        assert!(phone.app.menu);
+        phone.tap(pos2(100.0, 500.0));
+        assert!(!phone.app.menu && phone.app.settings.hidden_songs.is_empty());
+        phone.tap(more);
+        phone.tap(pos2(250.0, 50.0 + 24.0));
+        assert!(!phone.app.menu && phone.app.settings.hidden_songs[0].0 == "one");
+        // It plays on.
+        assert_eq!(phone.playing().as_deref(), Some("one"));
     }
 
     /// Sideways moves the shelf alone; up from a card scrolls the page, not the shelf.

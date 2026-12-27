@@ -4170,7 +4170,7 @@ mod tests {
 
     fn shot_ctx() -> egui::Context {
         let ctx = egui::Context::default();
-        super::super::fonts(&ctx, 0);
+        super::super::fonts(&ctx, &crate::settings::Settings::load());
         for _ in 0..2 {
             ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         }

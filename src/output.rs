@@ -10,6 +10,17 @@ mod imp;
 
 pub use imp::*;
 
+/// How songs play, as Settings has it.
+#[derive(Clone, Copy)]
+pub struct Sound {
+    pub speed: f32,
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub keep_pitch: bool,
+    /// Pausing turns the music down first.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub fade: bool,
+}
+
 /// What the player is doing.
 #[derive(Clone, Copy, Default)]
 pub struct Snapshot {

@@ -18,10 +18,10 @@ use objc2_core_foundation::CGSize;
 use objc2_core_media::CMTime;
 use objc2_foundation::{NSData, NSMutableDictionary, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSString, NSURL};
 use objc2_media_player::*;
-use objc2_ui_kit::{UIApplication, UIApplicationDidEnterBackgroundNotification, UIApplicationWillEnterForegroundNotification, UIImage};
+use objc2_ui_kit::{UIApplication, UIApplicationDidEnterBackgroundNotification, UIApplicationWillEnterForegroundNotification, UIImage, UIPasteboard};
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::Snapshot;
+use super::{Snapshot, Sound};
 use crate::player::Cmd;
 use crate::yt::{Source, Track};
 
@@ -37,6 +37,12 @@ struct Deck {
     artwork: Option<Retained<MPMediaItemArtwork>>,
     /// The playing file's length, where Apple's player reads it wrong.
     length: Option<f64>,
+    sound: Sound,
+    /// How loud this song plays, and which turning up or down is the latest.
+    volume: f32,
+    ramp: u64,
+    /// Being turned down, to pause.
+    stopping: bool,
     /// Told once per load.
     failed: bool,
     /// What the lock screen was last told.
@@ -74,7 +80,7 @@ pub fn init(tx: UnboundedSender<Cmd>, ctx: egui::Context) {
             log::error!("audio session: {e}");
         }
         let player = AVPlayer::new(mtm);
-        DECK.with(|d| *d.borrow_mut() = Some(Deck { player, tx: tx.clone(), load: 0, track: Track::default(), artwork: None, length: None, failed: false, shown_playing: false, logged: 0 }));
+        DECK.with(|d| *d.borrow_mut() = Some(Deck { player, tx: tx.clone(), load: 0, track: Track::default(), artwork: None, length: None, sound: Sound { speed: 1.0, keep_pitch: true, fade: false }, volume: 1.0, ramp: 0, stopping: false, failed: false, shown_playing: false, logged: 0 }));
 
         observe(AVPlayerItemDidPlayToEndTimeNotification, |_| on_deck(|d, _| _ = d.tx.send(Cmd::Ended(d.load))));
         observe(UIApplicationDidEnterBackgroundNotification, |_| HIDDEN.store(true, Relaxed));
@@ -86,8 +92,8 @@ pub fn init(tx: UnboundedSender<Cmd>, ctx: egui::Context) {
         let center = MPRemoteCommandCenter::sharedCommandCenter();
         // Play and pause act right here: iOS may have the app suspended, and wakes it for
         // just this call.
-        command(&center.playCommand(), |_| on_deck(|d, _| d.play()));
-        command(&center.pauseCommand(), |_| on_deck(|d, _| d.player.pause()));
+        command(&center.playCommand(), |_| on_deck(|d, _| d.resume()));
+        command(&center.pauseCommand(), |_| on_deck(|d, _| d.pause()));
         command(&center.togglePlayPauseCommand(), |_| on_deck(|d, _| d.toggle()));
         let next = tx.clone();
         command(&center.nextTrackCommand(), move |_| _ = next.send(Cmd::Next));
@@ -142,20 +148,92 @@ unsafe fn command(command: &MPRemoteCommand, f: impl Fn(NonNull<MPRemoteCommandE
 }
 
 impl Deck {
-    fn play(&self) {
+    fn play(&mut self) {
+        self.ramp += 1;
+        self.stopping = false;
         // SAFETY: on the main thread (`Deck` never leaves it).
         unsafe {
             // Again each time: a call or another app may have taken the sound since.
             if let Err(e) = AVAudioSession::sharedInstance().setActive_error(true) {
                 log::error!("audio session: {e}");
             }
-            self.player.play();
+            self.player.setVolume(self.volume);
+            // Playing is having a speed.
+            self.player.setRate(self.sound.speed);
         }
     }
 
-    fn toggle(&self) {
+    fn playing(&self) -> bool {
         // SAFETY: as in `play`.
-        unsafe { if self.player.timeControlStatus() == AVPlayerTimeControlStatus::Paused { self.play() } else { self.player.pause() } }
+        !self.stopping && unsafe { self.player.timeControlStatus() != AVPlayerTimeControlStatus::Paused }
+    }
+
+    /// Play on after a pause.
+    fn resume(&mut self) {
+        if self.playing() {
+            return;
+        }
+        // SAFETY: as in `play`.
+        let from = unsafe { if self.stopping { self.player.volume() } else { 0.0 } };
+        self.play();
+        if self.sound.fade {
+            self.fade(from, self.volume);
+        }
+    }
+
+    fn pause(&mut self) {
+        if !self.playing() {
+            return;
+        }
+        // SAFETY: as in `play`.
+        unsafe {
+            if self.sound.fade {
+                self.stopping = true;
+                self.fade(self.player.volume(), 0.0);
+            } else {
+                self.player.pause();
+            }
+        }
+    }
+
+    /// Turn the volume over a fifth of a second, then pause if that's what it's for.
+    fn fade(&mut self, from: f32, to: f32) {
+        const STEPS: u16 = 10;
+        self.ramp += 1;
+        let ramp = self.ramp;
+        // SAFETY: as in `play`.
+        unsafe { self.player.setVolume(from) };
+        std::thread::spawn(move || {
+            for step in 1..=STEPS {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                on_deck(move |d, _| {
+                    if d.ramp != ramp {
+                        return;
+                    }
+                    // SAFETY: on the main thread.
+                    unsafe {
+                        d.player.setVolume(from + (to - from) * f32::from(step) / f32::from(STEPS));
+                        if step == STEPS && std::mem::take(&mut d.stopping) {
+                            d.player.pause();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// Songs played faster or slower sound higher or lower, or don't.
+    fn pitch(&self, item: &AVPlayerItem) {
+        // SAFETY: on the main thread; both names are Apple's own.
+        unsafe {
+            if let Some(how) = if self.sound.keep_pitch { AVAudioTimePitchAlgorithmSpectral } else { AVAudioTimePitchAlgorithmVarispeed } {
+                item.setAudioTimePitchAlgorithm(how);
+            }
+        }
+    }
+
+    fn toggle(&mut self) {
+        if self.playing() { self.pause() } else { self.resume() }
     }
 
     /// What the player is doing, and to whom it matters: `NOW` and the lock screen.
@@ -164,7 +242,7 @@ impl Deck {
         unsafe {
             let finite = |t: CMTime| Some(t.seconds()).filter(|s| s.is_finite()).unwrap_or(0.0);
             let item = self.player.currentItem();
-            let playing = item.is_some() && self.player.timeControlStatus() != AVPlayerTimeControlStatus::Paused;
+            let playing = item.is_some() && self.playing();
             let position = finite(self.player.currentTime());
             let step = position as u64 / 5;
             if playing && step != self.logged {
@@ -191,7 +269,7 @@ impl Deck {
     fn show(&mut self) {
         // SAFETY: as in `play`; each key is given the type Apple documents for it.
         unsafe {
-            self.shown_playing = self.player.timeControlStatus() != AVPlayerTimeControlStatus::Paused;
+            self.shown_playing = self.playing();
             let position = Some(self.player.currentTime().seconds()).filter(|s| s.is_finite()).unwrap_or(0.0);
             let length = f64::from(self.track.duration.unwrap_or(0));
             let info = NSMutableDictionary::<NSString, AnyObject>::new();
@@ -204,7 +282,7 @@ impl Deck {
             }
             number(MPMediaItemPropertyPlaybackDuration, length);
             number(MPNowPlayingInfoPropertyElapsedPlaybackTime, position);
-            number(MPNowPlayingInfoPropertyPlaybackRate, if self.shown_playing { 1.0 } else { 0.0 });
+            number(MPNowPlayingInfoPropertyPlaybackRate, if self.shown_playing { self.sound.speed.into() } else { 0.0 });
             if let Some(a) = &self.artwork {
                 info.insert(MPMediaItemPropertyArtwork, a);
             }
@@ -218,6 +296,7 @@ pub fn describe(load: u64, track: &Track) {
     let track = track.clone();
     on_deck(move |d, _| {
         (d.load, d.track, d.artwork, d.failed) = (load, track, None, false);
+        (d.ramp, d.stopping) = (d.ramp + 1, false);
         // SAFETY: on the main thread.
         unsafe {
             d.player.pause();
@@ -228,7 +307,7 @@ pub fn describe(load: u64, track: &Track) {
 }
 
 pub fn load(load: u64, source: &Source, at: f64) {
-    let Source { url, agent, length } = source.clone();
+    let Source { url, agent, length, .. } = source.clone();
     on_deck(move |d, mtm| {
         if load != d.load {
             return;
@@ -254,6 +333,7 @@ pub fn load(load: u64, source: &Source, at: f64) {
             if let Some(length) = length {
                 item.setForwardPlaybackEndTime(CMTime::with_seconds(length, 600));
             }
+            d.pitch(&item);
             d.length = length;
             // `ios/try.sh` looks for this line.
             log::info!("starting song {load}{}", if HIDDEN.load(Relaxed) { " in the background" } else { "" });
@@ -285,6 +365,50 @@ pub fn seek(to: f64) {
             d.player.seekToTime_completionHandler(CMTime::with_seconds(to, 600), &done);
         }
     });
+}
+
+pub fn sound(sound: Sound) {
+    on_deck(move |d, _| {
+        d.sound = sound;
+        // SAFETY: on the main thread.
+        unsafe {
+            if let Some(item) = d.player.currentItem() {
+                d.pitch(&item);
+            }
+            // A paused one would start playing.
+            if d.playing() && d.player.rate() != 0.0 {
+                d.player.setRate(sound.speed);
+                d.show();
+            }
+        }
+    });
+}
+
+/// How loud the song plays, 0 to 1.
+pub fn volume(volume: f32) {
+    on_deck(move |d, _| {
+        d.volume = volume;
+        if d.playing() {
+            d.ramp += 1;
+            // SAFETY: on the main thread.
+            unsafe { d.player.setVolume(volume) };
+        }
+    });
+}
+
+/// Keep the phone from locking by itself, or don't.
+pub fn awake(on: bool) {
+    on_deck(move |_, mtm| UIApplication::sharedApplication(mtm).setIdleTimerDisabled(on));
+}
+
+pub fn copy(text: &str) {
+    // SAFETY: called by the screens, on the main thread.
+    unsafe { UIPasteboard::generalPasteboard().setString(Some(&NSString::from_str(text))) };
+}
+
+pub fn copied() -> Option<String> {
+    // SAFETY: as in `copy`.
+    unsafe { UIPasteboard::generalPasteboard().string() }.map(|s| s.to_string())
 }
 
 /// The playing song's cover, for the lock screen.

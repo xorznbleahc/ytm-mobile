@@ -15,7 +15,7 @@ pub struct Session {
     pub cookie: String,
     /// Which of the browser's accounts, and the channel it acts as when that isn't its own.
     index: u32,
-    page_id: Option<String>,
+    pub page_id: Option<String>,
     pub visitor: String,
 }
 
@@ -34,6 +34,11 @@ impl Session {
             page_id,
             visitor: between(&html, "\"VISITOR_DATA\":\"", "\"").context("YouTube gave no visitor ID")?.to_owned(),
         })
+    }
+
+    /// The same sign-in, acting as another of its channels.
+    pub fn on_channel(self, page_id: Option<String>) -> Self {
+        Self { page_id, ..self }
     }
 
     /// Add the signed-in headers for a request to `origin`.

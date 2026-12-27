@@ -3,12 +3,12 @@ use std::time::Instant;
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::Snapshot;
+use super::{Snapshot, Sound};
 use crate::player::Cmd;
 use crate::yt::{Source, Track};
 
-#[derive(Default)]
 struct Clock {
+    speed: f64,
     tx: Option<UnboundedSender<Cmd>>,
     load: u64,
     length: f64,
@@ -16,9 +16,15 @@ struct Clock {
     since: Option<Instant>,
 }
 
+impl Default for Clock {
+    fn default() -> Self {
+        Self { speed: 1.0, tx: None, load: 0, length: 0.0, at: 0.0, since: None }
+    }
+}
+
 impl Clock {
     fn position(&self) -> f64 {
-        self.at + self.since.map_or(0.0, |s| s.elapsed().as_secs_f64())
+        self.at + self.since.map_or(0.0, |s| s.elapsed().as_secs_f64() * self.speed)
     }
 }
 
@@ -50,6 +56,24 @@ pub fn pause() {
 
 pub fn seek(to: f64) {
     with(|c| (c.at, c.since) = (to, c.since.map(|_| Instant::now())));
+}
+
+pub fn sound(sound: Sound) {
+    with(|c| (c.at, c.since, c.speed) = (c.position(), c.since.map(|_| Instant::now()), sound.speed.into()));
+}
+
+pub fn volume(_volume: f32) {}
+
+pub fn awake(_on: bool) {}
+
+static COPIED: Mutex<String> = Mutex::new(String::new());
+
+pub fn copy(text: &str) {
+    *COPIED.lock().unwrap() = text.to_owned();
+}
+
+pub fn copied() -> Option<String> {
+    Some(COPIED.lock().unwrap().clone())
 }
 
 pub fn artwork(_bytes: Vec<u8>) {}

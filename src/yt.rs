@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 use crate::account::{self, Session};
 use crate::lyrics::{self, Lyrics};
-use crate::pages::{self, Browse, Found, Items, LIBRARY, Page, Rating, Shelf};
+use crate::pages::{self, Browse, Channel, Found, Items, LIBRARY, Page, Rating, Shelf};
+use crate::settings::{RESTRICTED, Settings};
 use crate::translate::{self, Extras};
 use crate::{jsc, login, tv};
 
@@ -44,6 +45,27 @@ pub struct Track {
     pub explicit: bool,
 }
 
+impl Track {
+    pub fn to_json(&self) -> Value {
+        json!({"id": self.id, "title": self.title, "artists": self.artists, "artist_id": self.artist_id, "album": self.album, "duration": self.duration, "cover": self.cover, "explicit": self.explicit})
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let text = |key: &str| v[key].as_str().map(str::to_owned);
+        Some(Self {
+            id: text("id")?,
+            title: text("title")?,
+            artists: text("artists").unwrap_or_default(),
+            artist_id: text("artist_id"),
+            album: text("album"),
+            duration: v["duration"].as_u64().map(|d| d as u32),
+            cover: text("cover"),
+            plays: None,
+            explicit: v["explicit"] == true,
+        })
+    }
+}
+
 /// Where a song plays from.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
@@ -53,6 +75,8 @@ pub struct Source {
     pub agent: Option<&'static str>,
     /// Seconds, where Apple's player reads the file's length wrong.
     pub length: Option<f64>,
+    /// In dB over the level YouTube plays songs at, where it says.
+    pub loudness: Option<f32>,
 }
 
 /// YouTube wants an account for this song, or on this connection.
@@ -77,6 +101,8 @@ struct Account {
 struct Web {
     version: String,
     visitor: String,
+    /// Where YouTube takes this connection to be.
+    country: String,
 }
 
 pub struct Api {
@@ -85,13 +111,18 @@ pub struct Api {
     account: tokio::sync::Mutex<Option<Account>>,
     solver: jsc::Solver,
     refused: Mutex<Option<Instant>>,
+    settings: Mutex<Settings>,
 }
 
 impl Api {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(settings: Settings) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder().user_agent(UA).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(20)).build()?;
         let account = login::saved().map(|cookie| Account { cookie, session: None });
-        Ok(Self { http, web: Default::default(), account: account.into(), solver: Default::default(), refused: Default::default() })
+        Ok(Self { http, web: Default::default(), account: account.into(), solver: Default::default(), refused: Default::default(), settings: settings.into() })
+    }
+
+    pub fn set(&self, settings: Settings) {
+        *self.settings.lock().unwrap() = settings;
     }
 
     pub async fn signed_in(&self) -> bool {
@@ -120,7 +151,8 @@ impl Api {
             login::save(&session.cookie);
             (account.cookie, account.session) = (session.cookie.clone(), Some(session));
         }
-        Ok(account.session.clone())
+        let channel = self.settings.lock().unwrap().channel.clone();
+        Ok(account.session.clone().map(|s| if let Some(channel) = channel { s.on_channel(channel) } else { s }))
     }
 
     /// Take in the cookies Google answered a request made with `old` with.
@@ -162,6 +194,7 @@ impl Api {
         let web = Web {
             version: between(&html, "\"INNERTUBE_CLIENT_VERSION\":\"", "\"").context("YouTube Music sent an unexpected page")?.to_owned(),
             visitor: between(&html, "\"VISITOR_DATA\":\"", "\"").context("YouTube Music gave no visitor ID")?.to_owned(),
+            country: between(&html, "\"GL\":\"", "\"").unwrap_or("US").to_owned(),
         };
         *slot = Some(web.clone());
         Ok(web)
@@ -201,6 +234,14 @@ impl Api {
         self.ask("browse", json!({"continuation": token}), true).await
     }
 
+    /// The Google account's channels, its own first; and the page ID of the one in use.
+    pub async fn channels(&self) -> anyhow::Result<(Vec<Channel>, Option<String>)> {
+        let session = self.session().await?.context("Sign in first.")?;
+        let list = pages::channels(&self.ask_once("account/accounts_list", &json!({}), false, Some(&session.clone().on_channel(None))).await?);
+        anyhow::ensure!(!list.is_empty(), "YouTube Music listed no channels for this account.");
+        Ok((list, session.page_id))
+    }
+
     /// Ask as the signed-in account, or not at all.
     async fn own(&self, what: &str, body: Value) -> anyhow::Result<Value> {
         let session = self.session().await?.context("Sign in from Library first.")?;
@@ -216,10 +257,11 @@ impl Api {
     }
 
     /// A song's lyrics from every source, the best first; `length` in seconds tells it from
-    /// other versions. NetEase is asked only with `netease`.
-    pub async fn lyrics(&self, track: &Track, length: f64, netease: bool) -> anyhow::Result<Vec<Lyrics>> {
+    /// other versions. Settings say which are asked.
+    pub async fn lyrics(&self, track: &Track, length: f64) -> anyhow::Result<Vec<Lyrics>> {
+        let settings = self.settings.lock().unwrap().clone();
         let q = lyrics::Query { video_id: &track.id, title: &track.title, artists: &track.artists, length };
-        let (found, all) = lyrics::fetch(&self.http, &q, netease, self.own_lyrics(&track.id, length)).await;
+        let (found, all) = lyrics::fetch(&self.http, &q, &settings, self.own_lyrics(&track.id, length)).await;
         anyhow::ensure!(all || !found.is_empty(), "The lyrics didn't load. Check your internet and try again.");
         Ok(found)
     }
@@ -307,7 +349,18 @@ impl Api {
         let web = self.web(fresh).await?;
         let visitor = session.map_or(&web.visitor, |s| &s.visitor);
         let mut body = body.clone();
-        body["context"] = json!({"client": {"clientName": "WEB_REMIX", "clientVersion": web.version, "hl": "en", "gl": "US", "visitorData": visitor}});
+        let (country, restricted) = {
+            let s = self.settings.lock().unwrap();
+            (s.country().unwrap_or(&web.country).to_owned(), s.on(RESTRICTED))
+        };
+        body["context"] = json!({"client": {"clientName": "WEB_REMIX", "clientVersion": web.version, "hl": "en", "gl": country, "visitorData": visitor}});
+        // Charts go by the page's own list of countries.
+        if body["browseId"] == pages::CHARTS {
+            body["formData"] = json!({"selectedValues": [country]});
+        }
+        if restricted {
+            body["context"]["user"] = json!({"enableSafetyMode": true});
+        }
         let request = self
             .http
             .post(format!("{ORIGIN}/youtubei/v1/{what}?prettyPrint=false"))
@@ -335,7 +388,7 @@ impl Api {
         // For `ios/try.sh`: YouTube takes GitHub's servers for bots and gives them no songs.
         if let Ok(url) = std::env::var("YTM_TEST_STREAM") {
             let length = std::env::var("YTM_TEST_LENGTH").ok().and_then(|l| l.parse().ok());
-            return Ok(Source { url, agent: length.map(|_| UA), length });
+            return Ok(Source { url, agent: length.map(|_| UA), length, loudness: None });
         }
         let distrusted = self.refused.lock().unwrap().is_some_and(|at| at.elapsed() < DISTRUST);
         if !distrusted || !self.signed_in().await {
@@ -348,7 +401,7 @@ impl Api {
                 answer => answer,
             };
             match answer {
-                Ok(url) => return Ok(Source { url, ..Default::default() }),
+                Ok((url, loudness)) => return Ok(Source { url, loudness, ..Default::default() }),
                 Err(e) if e.is::<SignInNeeded>() && self.signed_in().await => *self.refused.lock().unwrap() = Some(Instant::now()),
                 Err(e) => return Err(e),
             }
@@ -360,7 +413,7 @@ impl Api {
         stream
     }
 
-    async fn stream_once(&self, id: &str, fresh: bool) -> anyhow::Result<String> {
+    async fn stream_once(&self, id: &str, fresh: bool) -> anyhow::Result<(String, Option<f32>)> {
         let visitor = self.web(fresh).await?.visitor;
         let body = json!({
             "context": {"client": {
@@ -392,18 +445,26 @@ impl Api {
         }
         anyhow::ensure!(status["status"] == "OK", "{}", status["reason"].as_str().unwrap_or("YouTube won't play this song"));
         let streams = &answer["streamingData"];
+        let format = arr(&streams["adaptiveFormats"]).iter().find(|f| f["itag"] == 140).unwrap_or(&Value::Null);
         if let Some(master) = streams["hlsManifestUrl"].as_str() {
             let master = self.http.get(master).send().await?.error_for_status()?.text().await?;
             if let Some(url) = hls_audio(&master) {
-                return Ok(url);
+                return Ok((url, loudness(&answer, format)));
             }
         }
-        arr(&streams["adaptiveFormats"]).iter().find(|f| f["itag"] == 140).and_then(|f| f["url"].as_str()).map(str::to_owned).context("YouTube gave no audio for this song")
+        format["url"].as_str().map(|url| (url.to_owned(), loudness(&answer, format))).context("YouTube gave no audio for this song")
     }
 
     pub async fn image(&self, url: &str) -> anyhow::Result<Vec<u8>> {
         Ok(self.http.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
     }
+}
+
+/// A song's loudness over YouTube's own level, in dB: its format's figure, else the song's.
+pub fn loudness(answer: &Value, format: &Value) -> Option<f32> {
+    let song = &answer["playerConfig"]["audioConfig"];
+    let all = || Some(song["trackAbsoluteLoudnessLkfs"].as_f64().or_else(|| song["perceptualLoudnessDb"].as_f64())? - song["loudnessTargetLkfs"].as_f64().unwrap_or(-14.0));
+    format["loudnessDb"].as_f64().or_else(all).map(|db| db as f32)
 }
 
 /// The AAC-LC audio (group 234) in an HLS master playlist.
@@ -433,11 +494,27 @@ pub fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{ALL, COUNTRY};
 
     #[test]
     fn cover_sizes() {
         assert_eq!(sized("https://lh3.googleusercontent.com/x=w60-h60-l90-rj", 544), "https://lh3.googleusercontent.com/x=w544-h544-l90-rj");
         assert_eq!(sized("https://i.ytimg.com/vi/x/default.jpg?a=b", 544), "https://i.ytimg.com/vi/x/default.jpg?a=b");
+    }
+
+    #[test]
+    fn songs_are_kept_as_they_were() {
+        let t = Track { id: "a".into(), title: "T".into(), artists: "B".into(), artist_id: Some("UC1".into()), duration: Some(90), explicit: true, ..Default::default() };
+        assert_eq!(Track::from_json(&t.to_json()), Some(t));
+        assert_eq!(Track::from_json(&Value::Null), None);
+    }
+
+    #[test]
+    fn loudness_is_the_formats_else_the_songs() {
+        let answer = json!({"playerConfig": {"audioConfig": {"perceptualLoudnessDb": -8.5, "loudnessTargetLkfs": -14.0}}});
+        assert_eq!(loudness(&answer, &json!({"loudnessDb": 3.25})), Some(3.25));
+        assert_eq!(loudness(&answer, &Value::Null), Some(5.5));
+        assert_eq!(loudness(&Value::Null, &Value::Null), None);
     }
 
     #[test]
@@ -451,11 +528,13 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn finds_and_opens_a_real_song() {
-        let api = Api::new().unwrap();
+        let api = Api::new(Settings::load()).unwrap();
         let found = api.search("daft punk one more time").await.unwrap();
         let songs = &found.songs;
         assert!(found.top.is_some() && found.shelves.len() > 1 && songs.len() > 5 && songs[0].duration.is_some() && songs[0].cover.is_some(), "{songs:?}");
-        let playlist = String::from_utf8(api.image(&api.stream(&songs[0].id, |_| ()).await.unwrap().url).await.unwrap()).unwrap();
+        let source = api.stream(&songs[0].id, |_| ()).await.unwrap();
+        assert!(source.loudness.is_some_and(|db| db.abs() < 20.0), "{source:?}");
+        let playlist = String::from_utf8(api.image(&source.url).await.unwrap()).unwrap();
         let segment = playlist.lines().find(|l| l.starts_with("https://")).unwrap();
         assert!(playlist.starts_with("#EXTM3U") && api.image(segment).await.unwrap().starts_with(b"ID3"));
     }
@@ -463,7 +542,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn explores_and_plays_a_real_radio() {
-        let api = Api::new().unwrap();
+        let api = Api::new(Settings::load()).unwrap();
         let explore = api.page(&Browse::new(pages::EXPLORE)).await.unwrap();
         let Items::Links(links) = &explore.shelves[0].items else { panic!("{:?}", explore.shelves[0]) };
         assert_eq!(links.len(), 3);
@@ -481,12 +560,22 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
+    async fn charts_go_by_the_country() {
+        let mut settings = Settings::load();
+        settings.set(COUNTRY, ALL[COUNTRY].options.iter().position(|o| *o == "Japan").unwrap());
+        let api = Api::new(settings).unwrap();
+        let charts = format!("{:?}", api.page(&Browse::new(pages::CHARTS)).await.unwrap());
+        assert!(charts.contains("Trending 20 Japan"), "{charts}");
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn finds_real_lyrics() {
         use crate::lyrics::{Provider, Sync};
-        let api = Api::new().unwrap();
+        let api = Api::new(Settings::load()).unwrap();
         let song = api.search("daft punk one more time").await.unwrap().songs[0].clone();
         let length = f64::from(song.duration.unwrap());
-        let found = api.lyrics(&song, length, true).await.unwrap();
+        let found = api.lyrics(&song, length).await.unwrap();
         println!("{:?}", found.iter().map(|l| (l.provider, l.sync, l.lines.len())).collect::<Vec<_>>());
         for wanted in [Provider::LrclibWord, Provider::LrclibSynced, Provider::YoutubeSynced] {
             assert!(found.iter().any(|l| l.provider == wanted && l.lines.len() > 20), "{wanted:?}");
@@ -499,7 +588,7 @@ mod tests {
     #[ignore]
     async fn opens_real_pages() {
         use pages::{Card, HOME, Kind, Target};
-        let api = Api::new().unwrap();
+        let api = Api::new(Settings::load()).unwrap();
         let mut home = api.page(&Browse::new(HOME)).await.unwrap();
         assert!(home.kind == Kind::Home && home.chips.len() > 3, "{:?}", home.chips);
         let first = home.shelves.len();

@@ -4,9 +4,11 @@
 
 use serde_json::Value;
 
+use crate::settings::Settings;
 use crate::yt::{Track, arr};
 
 pub const HOME: &str = "FEmusic_home";
+pub const CHARTS: &str = "FEmusic_charts";
 /// What Search shows before anything is searched for.
 pub const EXPLORE: &str = "FEmusic_explore";
 /// The signed-in account's own pages, as Library's chips have them.
@@ -159,6 +161,33 @@ pub fn library(v: &Value) -> Option<Page> {
     let (tracks, cards) = (rows(&list["contents"]), grid(&items));
     let shelves = if tracks.is_empty() && !cards.is_empty() { vec![Shelf { strap: None, title: String::new(), items: Items::Grid(cards) }] } else { vec![] };
     Some(Page { tracks, shelves, more: continuation(list).or_else(|| last_token(&items)), ..Default::default() })
+}
+
+/// Take the songs and artists Settings hides out of a page.
+pub fn hide(page: &mut Page, settings: &Settings) {
+    page.tracks.retain(|t| !settings.hides(t));
+    hide_shelves(&mut page.shelves, settings);
+}
+
+pub fn hide_shelves(shelves: &mut Vec<Shelf>, settings: &Settings) {
+    shelves.retain_mut(|s| match &mut s.items {
+        Items::Songs(songs) => {
+            songs.retain(|t| !settings.hides(t));
+            !songs.is_empty()
+        }
+        Items::Cards(cards) | Items::Grid(cards) => {
+            cards.retain(|c| shows(c, settings));
+            !cards.is_empty()
+        }
+        Items::Links(_) => true,
+    });
+}
+
+pub fn shows(c: &Card, settings: &Settings) -> bool {
+    match &c.target {
+        Target::Song(t) => !settings.hides(t),
+        Target::Page(page) => !settings.hides_artist(&page.id),
+    }
 }
 
 /// What comes after a page: its songs or shelves, added to it.
@@ -317,6 +346,48 @@ pub fn radio(v: &Value) -> Vec<Track> {
         .collect()
 }
 
+/// A channel of the signed-in Google account, with its library and likes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Channel {
+    pub name: String,
+    pub handle: Option<String>,
+    /// None for the account's own.
+    pub page_id: Option<String>,
+}
+
+/// The account switcher's channels: the account's own, then the brand channels it manages.
+/// Other Google accounts signed in on the same page can't be acted as, nor can their
+/// channels, so they're left out; without the selected account, all are.
+pub fn channels(v: &Value) -> Vec<Channel> {
+    fn items<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+        match v {
+            Value::Object(m) => m.iter().for_each(|(k, x)| if k == "accountItem" { out.push(x) } else { items(x, out) }),
+            Value::Array(a) => a.iter().for_each(|x| items(x, out)),
+            _ => {}
+        }
+    }
+    let plain = |v: &Value| v["simpleText"].as_str().map(str::to_owned).or_else(|| text(v)).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let mut found = Vec::new();
+    items(v, &mut found);
+    // Whether it's selected, the sign-in it belongs to, and the channel.
+    let listed: Vec<(bool, Option<&str>, Channel)> = found
+        .into_iter()
+        .filter_map(|i| {
+            let tokens = arr(&i["serviceEndpoint"]["selectActiveIdentityEndpoint"]["supportedTokens"]);
+            // "<page>||<manager>" for a brand channel, "<account>||" for an account's own.
+            let login = tokens.iter().find_map(|t| t["datasyncIdToken"]["datasyncIdToken"].as_str()).and_then(|d| d.split_once("||"));
+            let login = login.map(|(page, manager)| if manager.is_empty() { page } else { manager }).filter(|l| !l.is_empty());
+            let page_id = tokens.iter().find_map(|t| t["pageIdToken"]["pageId"].as_str()).map(str::to_owned);
+            let handle = plain(&i["channelHandle"]).or_else(|| plain(&i["accountByline"]).filter(|b| b.starts_with('@')));
+            Some((i["isSelected"] == true, login, Channel { name: plain(&i["accountName"])?, handle, page_id }))
+        })
+        .collect();
+    let Some((_, login, own)) = listed.iter().find(|(selected, _, c)| *selected && c.page_id.is_none()) else { return vec![] };
+    let alone = listed.iter().filter(|(.., c)| c.page_id.is_none()).count() == 1;
+    let theirs = |l: &Option<&str>| if l.is_some() && login.is_some() { l == login } else { alone };
+    std::iter::once(own).chain(listed.iter().filter(|(_, l, c)| c.page_id.is_some() && theirs(l)).map(|(.., c)| c)).cloned().collect()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Rating {
     #[default]
@@ -458,6 +529,42 @@ fn seconds(s: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn account(name: &str, selected: bool, page: Option<&str>, login: &str) -> Value {
+        let mut tokens = vec![json!({"datasyncIdToken": {"datasyncIdToken": login}})];
+        tokens.extend(page.map(|p| json!({"pageIdToken": {"pageId": p}})));
+        json!({"accountItem": {"accountName": {"simpleText": name}, "isSelected": selected, "serviceEndpoint": {"selectActiveIdentityEndpoint": {"supportedTokens": tokens}}}})
+    }
+
+    #[test]
+    fn channels_are_the_accounts_own_then_its_brand_channels() {
+        let v = json!({"actions": [
+            account("Ada", true, None, "111||"), account("Ada Records", false, Some("900"), "900||111"),
+            account("Bob", false, None, "222||"), account("Bob's Band", false, Some("902"), "902||222"),
+        ]});
+        let list = |v: &Value| channels(v).into_iter().map(|c| (c.name, c.page_id)).collect::<Vec<_>>();
+        assert_eq!(list(&v), [("Ada".to_owned(), None), ("Ada Records".to_owned(), Some("900".to_owned()))]);
+        assert!(list(&json!([account("Ada", false, None, "111||")])).is_empty());
+        // Whose this brand channel is isn't said: this account's only when there's no other.
+        let brand = account("Band", false, Some("902"), "");
+        assert_eq!(list(&json!([account("Ada", true, None, "111||"), account("Bob", false, None, "222||"), brand])).len(), 1);
+        assert_eq!(list(&json!([account("Ada", true, None, "111||"), brand])).len(), 2);
+    }
+
+    #[test]
+    fn hidden_songs_and_artists_leave_a_page() {
+        let mut settings = Settings::load();
+        settings.hidden_songs.push(("a".into(), String::new()));
+        settings.hidden_artists.push(("UC1".into(), String::new()));
+        let song = |id: &str, artist: &str| Track { id: id.into(), artist_id: Some(artist.into()), ..Default::default() };
+        let card = |target| Card { title: String::new(), subtitle: String::new(), cover: None, round: false, target };
+        let shelf = |items| Shelf { strap: None, title: String::new(), items };
+        let shelves = vec![shelf(Items::Songs(vec![song("a", "x")])), shelf(Items::Cards(vec![card(Target::Page(Browse::new("UC1"))), card(Target::Song(song("b", "x")))]))];
+        let mut page = Page { tracks: vec![song("a", "x"), song("b", "UC1"), song("c", "x")], shelves, ..Default::default() };
+        hide(&mut page, &settings);
+        assert_eq!(page.tracks, [song("c", "x")]);
+        assert!(matches!(&page.shelves[..], [Shelf { items: Items::Cards(c), .. }] if c.len() == 1));
+    }
 
     fn link(text: &str, kind: &str, id: &str) -> Value {
         json!({"text": text, "navigationEndpoint": {"browseEndpoint": {"browseId": id, "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": format!("MUSIC_PAGE_TYPE_{kind}")}}}}})

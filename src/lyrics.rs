@@ -11,6 +11,8 @@ use std::time::Duration;
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::settings::{self, FIRST, LRCLIB, Settings, UNISON, YOUTUBE};
+
 const UNISON_API: &str = "https://unison.betterlyrics.org/lyrics";
 const LRCLIB_SEARCH: &str = "https://lrclib.net/api/search";
 const NETEASE: &str = "https://music.163.com";
@@ -162,9 +164,16 @@ impl Query<'_> {
 
 /// Every source's lyrics for a song, `youtube`'s among them, the best first; and whether they
 /// all answered.
-pub async fn fetch(http: &reqwest::Client, q: &Query<'_>, netease: bool, youtube: impl Future<Output = anyhow::Result<Vec<Lyrics>>>) -> (Vec<Lyrics>, bool) {
-    let netease = async { if netease { fetch_netease(http, q).await } else { Ok(vec![]) } };
-    let (youtube, lrclib, unison, netease) = tokio::join!(youtube, fetch_lrclib(http, q), fetch_unison(http, q), netease);
+pub async fn fetch(http: &reqwest::Client, q: &Query<'_>, settings: &Settings, youtube: impl Future<Output = anyhow::Result<Vec<Lyrics>>>) -> (Vec<Lyrics>, bool) {
+    async fn asked(on: bool, lyrics: impl Future<Output = anyhow::Result<Vec<Lyrics>>>) -> anyhow::Result<Vec<Lyrics>> {
+        if on { lyrics.await } else { Ok(vec![]) }
+    }
+    let (youtube, lrclib, unison, netease) = tokio::join!(
+        asked(settings.on(YOUTUBE), youtube),
+        asked(settings.on(LRCLIB), fetch_lrclib(http, q)),
+        asked(settings.on(UNISON), fetch_unison(http, q)),
+        asked(settings.on(settings::NETEASE), fetch_netease(http, q)),
+    );
     let (mut sources, mut all) = (Vec::new(), true);
     let mut add = |name, found: anyhow::Result<Vec<Lyrics>>| match found {
         Ok(found) => sources.extend(found.into_iter().filter(usable)),
@@ -177,14 +186,15 @@ pub async fn fetch(http: &reqwest::Client, q: &Query<'_>, netease: bool, youtube
     add("LRCLIB", lrclib);
     add("Unison", unison);
     add("NetEase", netease);
-    if let Some((title, edit)) = original_lookup(q, &sources) {
+    if let Some((title, edit)) = original_lookup(q, &sources).filter(|_| settings.on(LRCLIB)) {
         let artist = main_artist(q.artists);
         match search_lrclib(http, &title, artist).await {
             Ok(hits) => sources.extend(from_lrclib_original(&hits, &title, artist, edit, q.length)),
             Err(e) => log::warn!("the original's lyrics: {e:#}"),
         }
     }
-    sources.sort_by_key(|l| l.provider);
+    let first = [None, Some("Unison"), Some("LRCLIB"), Some("YouTube Music")][settings.get(FIRST)];
+    sources.sort_by_key(|l| (first.is_some_and(|name| !l.provider.name().starts_with(name)), l.provider));
     (sources, all)
 }
 

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::account::{Session, set_cookies};
 use crate::jsc::Player;
-use crate::yt::{Source, arr};
+use crate::yt::{Source, arr, loudness};
 
 const ORIGIN: &str = "https://www.youtube.com";
 const VERSION: &str = "5.20260707";
@@ -83,7 +83,7 @@ async fn one(http: &reqwest::Client, session: &Session, player: &Player, id: &st
     }
     opens(http, &url, agent, format).await?;
     let length = format["approxDurationMs"].as_str().and_then(|d| d.parse::<f64>().ok()).map(|ms| ms / 1000.0);
-    Ok(Source { url, agent: Some(agent), length })
+    Ok(Source { url, agent: Some(agent), length, loudness: loudness(&answer, format) })
 }
 
 /// The best AAC without DRM that has an address.

@@ -1,18 +1,20 @@
 //! What plays and what's next. Runs on its own thread, never the interface's: egui
 //! doesn't run while the phone is locked, and the next song still has to start.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::output::{self, Snapshot};
+use crate::output::{self, Snapshot, Sound};
 use crate::art::{self, Art};
 use crate::login;
 use crate::lyrics::Lyrics;
 use crate::translate::Extras;
-use crate::pages::{self, Browse, Found, Page, Rating};
+use crate::pages::{self, Browse, Channel, Found, Page, Rating};
+use crate::settings::{self, Settings};
 use crate::yt::{Api, Source, Track, sized};
 
 /// How soon a failed look-up of the next song's stream is tried again.
@@ -23,10 +25,30 @@ const FRESH: Duration = Duration::from_secs(4 * 3600);
 const RESTART: f64 = 3.0;
 /// How often Google is asked for the session's newer cookies.
 const REFRESH: Duration = Duration::from_secs(600);
+/// How often the queue and the place in it are written down while a song plays.
+const NOTED: Duration = Duration::from_secs(10);
+/// A song counts as listened to after this many seconds.
+const HEARD: f64 = 5.0;
+const HISTORY_KEPT: usize = 200;
+/// Smart shuffle mixes one song in after this many.
+const MIXED_AFTER: usize = 3;
 pub const COVER_PX: u32 = 544;
 pub const THUMB_PX: u32 = 120;
 
 pub enum Cmd {
+    /// Settings changed.
+    Settings(Box<Settings>),
+    ClearHistory,
+    /// Forget the pages, covers and lyrics loaded.
+    ClearCache,
+    /// List the account's channels.
+    Channels,
+    Listed(Result<(Vec<Channel>, Option<String>), String>),
+    /// Songs like this one, for after the queue's end; or to mix into it.
+    Follow(String, Result<Vec<Track>, String>),
+    Mixed(String, Result<Vec<Track>, String>),
+    /// YouTube took a dislike of this song.
+    Disliked(String),
     Search(String),
     Play(Vec<Track>, usize),
     /// Play these in a random order, and go on doing so.
@@ -42,8 +64,8 @@ pub enum Cmd {
     Rate(Rating),
     /// A song's rating as YouTube has it, and why when a new one didn't take.
     Rated(String, Rating, Option<String>),
-    /// Look up a song's lyrics; it's so many seconds long. On NetEase too, if so.
-    Lyrics(Track, f64, bool),
+    /// Look up a song's lyrics; it's so many seconds long.
+    Lyrics(Track, f64),
     Sung(String, Result<Vec<Lyrics>, String>),
     /// Look up a translation into a language, if there is one, and the Latin letters, to keep
     /// under a name.
@@ -118,6 +140,14 @@ pub struct State {
     pub lyrics: HashMap<String, Option<Result<Arc<Vec<Lyrics>>, String>>>,
     /// Translations by the name they were asked for under: `None` while on their way.
     pub extras: HashMap<String, Option<Arc<Extras>>>,
+    /// The account's channels, and the page ID of the one in use: `None` until asked for, then
+    /// until they're here.
+    #[allow(clippy::type_complexity)]
+    pub channels: Option<Option<Result<(Vec<Channel>, Option<String>), String>>>,
+    /// The songs listened to, the last one first.
+    pub history: Vec<Track>,
+    /// Which of the queue have started playing.
+    pub played: HashSet<String>,
     /// The sign-in page is open, or its session is being checked.
     pub signing_in: bool,
     /// Covers by address; `None` while on their way or when they failed.
@@ -140,6 +170,7 @@ impl State {
         let Some(now) = self.current().cloned() else { return };
         self.queue = songs.into_iter().filter(|t| t.id != now.id).collect();
         self.queue.insert(0, now);
+        self.played.clear();
         (self.index, self.unshuffled) = (0, None);
     }
 
@@ -150,21 +181,108 @@ impl State {
     }
 
     /// Shuffle what isn't playing, the playing song first; or put the queue back in order.
-    fn shuffle(&mut self, on: bool) {
+    /// With `unplayed`, an album's songs that have played stay before it.
+    fn shuffle(&mut self, on: bool, unplayed: bool) {
         if let Some(queue) = self.unshuffled.take() {
-            let id = self.current().map(|t| t.id.clone());
-            self.index = queue.iter().position(|t| Some(&t.id) == id.as_ref()).unwrap_or(0);
+            let now = self.current().cloned();
             self.queue = queue;
+            self.index = self.queue.iter().position(|t| Some(&t.id) == now.as_ref().map(|t| &t.id)).unwrap_or_else(|| {
+                // One mixed in: it plays on before the rest.
+                self.queue.splice(0..0, now);
+                0
+            });
         }
-        if on && self.index < self.queue.len() {
+        if on && let Some(now) = self.current().cloned() {
+            let album = now.album.is_some() && self.queue.iter().all(|t| t.album == now.album);
             self.unshuffled = Some(self.queue.clone());
-            self.queue.swap(0, self.index);
-            self.index = 0;
-            for i in (2..self.queue.len()).rev() {
-                self.queue.swap(i, 1 + random(i));
+            self.queue.remove(self.index);
+            let (mut before, mut after): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue).into_iter().partition(|t| unplayed && album && self.played.contains(&t.id));
+            for i in (1..after.len()).rev() {
+                after.swap(i, random(i + 1));
             }
+            self.index = before.len();
+            before.push(now);
+            before.append(&mut after);
+            self.queue = before;
         }
     }
+
+    /// Add songs to the queue's end, those that aren't in it yet.
+    fn follow(&mut self, songs: Vec<Track>) {
+        let new: Vec<Track> = songs.into_iter().filter(|t| self.queue.iter().all(|q| q.id != t.id)).collect();
+        if let Some(queue) = &mut self.unshuffled {
+            queue.extend(new.iter().cloned());
+        }
+        self.queue.extend(new);
+    }
+
+    /// Mix songs into the shuffled ones to come, one after every few.
+    fn mix(&mut self, songs: Vec<Track>) {
+        if self.unshuffled.is_none() {
+            return;
+        }
+        let mut new = songs.into_iter().filter(|t| self.queue.iter().all(|q| q.id != t.id)).collect::<Vec<_>>().into_iter();
+        let mut at = self.index + 1 + MIXED_AFTER;
+        while at <= self.queue.len()
+            && let Some(t) = new.next()
+        {
+            self.queue.insert(at, t);
+            at += MIXED_AFTER + 1;
+        }
+    }
+
+    /// Take out the songs mixed in that are still to come.
+    fn unmix(&mut self) {
+        let Some(own) = &self.unshuffled else { return };
+        let mut i = 0;
+        self.queue.retain(|t| {
+            i += 1;
+            i <= self.index + 1 || own.iter().any(|o| o.id == t.id)
+        });
+    }
+
+    /// Take the songs Settings hides out of everything loaded; the one playing stays.
+    fn hide(&mut self, settings: &Settings) {
+        for page in self.pages.values_mut().flatten().flatten() {
+            pages::hide(Arc::make_mut(page), settings);
+        }
+        hide_found(Arc::make_mut(&mut self.results), settings);
+        let before = self.queue.iter().take(self.index).filter(|t| settings.hides(t)).count();
+        let mut i = 0;
+        self.queue.retain(|t| {
+            i += 1;
+            i == self.index + 1 || !settings.hides(t)
+        });
+        self.index -= before;
+        let now = self.current().map(|t| t.id.clone());
+        if let Some(queue) = &mut self.unshuffled {
+            queue.retain(|t| Some(&t.id) == now.as_ref() || !settings.hides(t));
+        }
+    }
+
+    /// As it's kept for the next start.
+    fn written(&self) -> Value {
+        let songs = |queue: &[Track]| queue.iter().map(Track::to_json).collect::<Vec<_>>();
+        json!({"queue": songs(&self.queue), "index": self.index, "position": self.position, "unshuffled": self.unshuffled.as_deref().map(songs)})
+    }
+
+    fn read(&mut self, kept: &Value) {
+        let songs = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Track::from_json).collect::<Vec<_>>());
+        self.queue = songs(&kept["queue"]).unwrap_or_default();
+        self.unshuffled = songs(&kept["unshuffled"]);
+        self.index = kept["index"].as_u64().unwrap_or(0) as usize;
+        if self.index >= self.queue.len() {
+            self.index = 0;
+        }
+        self.position = kept["position"].as_f64().unwrap_or(0.0);
+        self.length = self.current().and_then(|t| t.duration).unwrap_or(0).into();
+    }
+}
+
+fn hide_found(found: &mut Found, settings: &Settings) {
+    found.songs.retain(|t| !settings.hides(t));
+    found.top = found.top.take().filter(|c| pages::shows(c, settings));
+    pages::hide_shelves(&mut found.shelves, settings);
 }
 
 /// A number under `n`.
@@ -188,12 +306,18 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn start(ctx: egui::Context) -> anyhow::Result<Self> {
+    pub fn start(ctx: egui::Context, settings: Settings) -> anyhow::Result<Self> {
         let (tx, rx) = unbounded_channel();
-        let state = Arc::new(Mutex::new(State::default()));
+        let mut state = State { history: settings::kept("history").as_array().map(|a| a.iter().filter_map(Track::from_json).collect()).unwrap_or_default(), ..Default::default() };
+        // The checks on a simulator start with nothing.
+        if (settings.on(settings::PICK_UP) || settings.on(settings::RESUME)) && std::env::var_os("YTM_TEST_QUERY").is_none() {
+            state.read(&settings::kept("queue"));
+        }
+        let state = Arc::new(Mutex::new(state));
         output::init(tx.clone(), ctx.clone());
-        let api = Arc::new(Api::new()?);
-        let engine = Engine { api, tx: tx.clone(), state: state.clone(), ctx, load: 0, search: 0, streams: HashMap::new(), waiting: None, retried: false };
+        output::sound(sound(&settings));
+        let api = Arc::new(Api::new(settings.clone())?);
+        let engine = Engine { settings, awake: false, asked: None, noted: Instant::now(), heard: 0, api, tx: tx.clone(), state: state.clone(), ctx, load: 0, search: 0, streams: HashMap::new(), waiting: None, retried: false };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         std::thread::Builder::new().name("player".into()).spawn(move || runtime.block_on(engine.run(rx)))?;
         Ok(Self { tx, state })
@@ -209,6 +333,15 @@ impl Player {
 }
 
 struct Engine {
+    settings: Settings,
+    /// The screen is kept on.
+    awake: bool,
+    /// The last song that songs like it were asked for, to go on with.
+    asked: Option<String>,
+    /// When the queue was last written down.
+    noted: Instant,
+    /// The last load noted as listened to.
+    heard: u64,
     api: Arc<Api>,
     tx: UnboundedSender<Cmd>,
     state: Arc<Mutex<State>>,
@@ -225,6 +358,15 @@ struct Engine {
 impl Engine {
     async fn run(mut self, mut rx: UnboundedReceiver<Cmd>) {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let s = self.state.lock().unwrap();
+        let (kept, url) = (s.current().is_some(), s.current().and_then(large_cover));
+        drop(s);
+        if let Some(url) = url {
+            self.cover(url);
+        }
+        if kept && self.settings.on(settings::RESUME) {
+            self.pick_up();
+        }
         let (api, tx) = (self.api.clone(), self.tx.clone());
         tokio::spawn(async move {
             let _ = tx.send(Cmd::SignedIn(Ok(api.signed_in().await)));
@@ -255,8 +397,14 @@ impl Engine {
     /// Whether anything shown changed.
     fn tick(&mut self) -> bool {
         let Snapshot { load, position, length, playing } = output::snapshot();
-        if load != self.load || self.waiting.is_some() {
+        // Nothing has been loaded yet: the last start's queue keeps its place.
+        if load != self.load || self.load == 0 || self.waiting.is_some() {
             return false;
+        }
+        let awake = playing && self.settings.on(settings::AWAKE);
+        if awake != self.awake {
+            self.awake = awake;
+            output::awake(awake);
         }
         let mut s = self.state.lock().unwrap();
         let changed = s.playing != playing || s.position != position;
@@ -267,7 +415,25 @@ impl Engine {
         // The next song's stream is known early, so it starts at once: iOS suspends a
         // locked phone's app soon after the sound stops.
         let next = s.next().filter(|_| playing).map(|i| s.queue[i].id.clone());
+        // So are the songs that go on after the queue.
+        let last = s.current().filter(|t| playing && next.is_none() && s.repeat == Repeat::Off && self.settings.on(settings::AUTOPLAY) && self.asked.as_ref() != Some(&t.id)).map(|t| t.id.clone());
+        let heard = s.current().filter(|_| position > HEARD && self.heard != load && self.settings.on(settings::HISTORY)).cloned();
+        if let Some(t) = heard {
+            self.heard = load;
+            s.history.retain(|h| h.id != t.id);
+            s.history.insert(0, t);
+            s.history.truncate(HISTORY_KEPT);
+            settings::keep("history", &s.history.iter().map(Track::to_json).collect());
+        }
+        if changed && self.noted.elapsed() > NOTED || s.position != 0.0 && changed && !playing {
+            self.noted = Instant::now();
+            settings::keep("queue", &s.written());
+        }
         drop(s);
+        if let Some(id) = last {
+            self.asked = Some(id.clone());
+            self.like(id, Cmd::Follow);
+        }
         if let Some(id) = next
             && !matches!(self.streams.get(&id), Some((Stream::Failed, when)) if when.elapsed() < AGAIN)
         {
@@ -278,6 +444,55 @@ impl Engine {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
+            Cmd::Settings(new) => self.set(*new),
+            Cmd::ClearHistory => {
+                self.state.lock().unwrap().history.clear();
+                settings::keep("history", &json!([]));
+            }
+            Cmd::ClearCache => {
+                let mut s = self.state.lock().unwrap();
+                s.pages.clear();
+                s.covers.clear();
+                s.lyrics.clear();
+                s.extras.clear();
+            }
+            Cmd::Channels => {
+                self.state.lock().unwrap().channels = Some(None);
+                let (api, tx) = (self.api.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    let _ = tx.send(Cmd::Listed(api.channels().await.map_err(|e| message(&e))));
+                });
+            }
+            Cmd::Listed(channels) => self.state.lock().unwrap().channels = Some(Some(channels)),
+            Cmd::Follow(id, songs) => {
+                let mut s = self.state.lock().unwrap();
+                match songs {
+                    Ok(mut songs) if s.current().is_some_and(|t| t.id == id) => {
+                        songs.retain(|t| !self.settings.hides(t));
+                        s.follow(songs);
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("songs to go on with: {e}"),
+                }
+            }
+            Cmd::Mixed(id, songs) => {
+                let mut s = self.state.lock().unwrap();
+                match songs {
+                    Ok(mut songs) if self.settings.on(settings::SMART) && s.queue.iter().any(|t| t.id == id) => {
+                        songs.retain(|t| !self.settings.hides(t));
+                        s.unmix();
+                        s.mix(songs);
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("songs to mix in: {e}"),
+                }
+            }
+            Cmd::Disliked(id) => {
+                let here = self.state.lock().unwrap().current().is_some_and(|t| t.id == id);
+                if here && self.settings.on(settings::DISLIKE_SKIPS) {
+                    self.step();
+                }
+            }
             Cmd::Search(query) => {
                 self.search += 1;
                 let mut s = self.state.lock().unwrap();
@@ -292,7 +507,8 @@ impl Engine {
                 let mut s = self.state.lock().unwrap();
                 s.searching = false;
                 match found {
-                    Ok(found) => {
+                    Ok(mut found) => {
+                        hide_found(&mut found, &self.settings);
                         log::info!("found {} songs", found.songs.len());
                         s.results = found.into();
                     }
@@ -312,7 +528,10 @@ impl Engine {
                     let _ = tx.send(Cmd::Opened(page, opened));
                 });
             }
-            Cmd::Opened(page, opened) => {
+            Cmd::Opened(page, mut opened) => {
+                if let Ok(page) = &mut opened {
+                    pages::hide(page, &self.settings);
+                }
                 let mut s = self.state.lock().unwrap();
                 match (&opened, s.pages.get(&page)) {
                     (Err(e), Some(Some(Ok(_)))) => log::warn!("reloading a page: {e}"),
@@ -331,31 +550,44 @@ impl Engine {
             }
             Cmd::After(page, after) => {
                 if let (Some(Some(Ok(there))), Some(v)) = (self.state.lock().unwrap().pages.get_mut(&page), after) {
-                    pages::add_more(Arc::make_mut(there), &v);
+                    let page = Arc::make_mut(there);
+                    pages::add_more(page, &v);
+                    pages::hide(page, &self.settings);
                 }
             }
             Cmd::Play(queue, index) => {
                 let mut s = self.state.lock().unwrap();
                 let shuffled = s.unshuffled.take().is_some();
                 (s.queue, s.index) = (queue, index);
-                s.shuffle(shuffled);
+                s.played.clear();
+                // The one asked for plays all the same.
+                s.hide(&self.settings);
+                s.shuffle(shuffled, false);
                 let index = s.index;
                 drop(s);
                 self.go(index);
+                self.mix();
             }
-            Cmd::PlayShuffled(queue) if queue.is_empty() => {}
-            Cmd::PlayShuffled(queue) => {
+            Cmd::PlayShuffled(mut queue) => {
+                queue.retain(|t| !self.settings.hides(t));
+                if queue.is_empty() {
+                    return;
+                }
                 let mut s = self.state.lock().unwrap();
                 (s.unshuffled, s.index, s.queue) = (None, random(queue.len()), queue);
-                s.shuffle(true);
+                s.played.clear();
+                s.shuffle(true, false);
                 drop(s);
                 self.go(0);
+                self.mix();
             }
             Cmd::Jump(index) => self.go(index),
             Cmd::Shuffle => {
                 let mut s = self.state.lock().unwrap();
                 let on = s.unshuffled.is_none();
-                s.shuffle(on);
+                s.shuffle(on, self.settings.on(settings::UNPLAYED));
+                drop(s);
+                self.mix();
             }
             Cmd::Repeat => {
                 let mut s = self.state.lock().unwrap();
@@ -367,18 +599,17 @@ impl Engine {
             }
             Cmd::Radio => {
                 let Some(id) = self.state.lock().unwrap().current().map(|t| t.id.clone()) else { return };
-                let (api, tx) = (self.api.clone(), self.tx.clone());
-                tokio::spawn(async move {
-                    let songs = api.radio(&id).await.map_err(|e| message(&e));
-                    let _ = tx.send(Cmd::Tuned(id, songs));
-                });
+                self.like(id, Cmd::Tuned);
             }
             Cmd::Tuned(id, songs) => {
                 let mut s = self.state.lock().unwrap();
                 // Another song by now: its queue stays.
                 if s.current().is_some_and(|t| t.id == id) {
                     match songs {
-                        Ok(songs) => s.tune(songs),
+                        Ok(mut songs) => {
+                            songs.retain(|t| !self.settings.hides(t));
+                            s.tune(songs);
+                        }
                         Err(e) => s.note = Some(e),
                     }
                 }
@@ -396,9 +627,11 @@ impl Engine {
                 s.ratings.insert(id.clone(), rating);
                 let (api, tx) = (self.api.clone(), self.tx.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = api.rate(&id, rating).await {
-                        let _ = tx.send(Cmd::Rated(id, was, Some(message(&e))));
-                    }
+                    let _ = match api.rate(&id, rating).await {
+                        Err(e) => tx.send(Cmd::Rated(id, was, Some(message(&e)))),
+                        Ok(()) if rating == Rating::Dislike => tx.send(Cmd::Disliked(id)),
+                        Ok(()) => return,
+                    };
                 });
             }
             Cmd::Rated(id, rating, why) => {
@@ -409,11 +642,11 @@ impl Engine {
                 }
                 s.note = why.or(s.note.take());
             }
-            Cmd::Lyrics(track, length, netease) => {
+            Cmd::Lyrics(track, length) => {
                 self.state.lock().unwrap().lyrics.insert(track.id.clone(), None);
                 let (api, tx) = (self.api.clone(), self.tx.clone());
                 tokio::spawn(async move {
-                    let lyrics = api.lyrics(&track, length, netease).await.map_err(|e| message(&e));
+                    let lyrics = api.lyrics(&track, length).await.map_err(|e| message(&e));
                     let _ = tx.send(Cmd::Sung(track.id, lyrics));
                 });
             }
@@ -434,7 +667,9 @@ impl Engine {
                 let (index, idle) = (s.index, s.error.is_some() && !s.loading);
                 let any = s.current().is_some();
                 drop(s);
-                if idle && any {
+                if any && self.load == 0 {
+                    self.pick_up();
+                } else if idle && any {
                     self.go(index);
                 } else if any && self.waiting.is_none() {
                     output::toggle();
@@ -512,6 +747,7 @@ impl Engine {
                             // They're this account's now.
                             s.pages.clear();
                             s.ratings.clear();
+                            s.channels = None;
                         }
                         s.signed_in = signed_in;
                         log::info!("signed {}", if signed_in { "in" } else { "out" });
@@ -539,6 +775,7 @@ impl Engine {
             }
             Cmd::SignedOut => {
                 let mut s = self.state.lock().unwrap();
+                s.channels = None;
                 s.pages.clear();
                 s.ratings.clear();
             }
@@ -555,6 +792,71 @@ impl Engine {
                 s.covers.insert(url, image);
             }
         }
+    }
+
+    /// Take in what changed in Settings.
+    fn set(&mut self, new: Settings) {
+        let old = std::mem::replace(&mut self.settings, new);
+        let new = &self.settings;
+        self.api.set(new.clone());
+        output::sound(sound(new));
+        let changed = |setting| old.get(setting) != new.get(setting);
+        let mut s = self.state.lock().unwrap();
+        if !old.same_songs(new) || old.channel != new.channel {
+            // What was left out of the pages comes back by loading them anew.
+            s.pages.clear();
+            s.hide(new);
+        }
+        if old.channel != new.channel {
+            (s.channels, s.ratings) = (None, HashMap::new());
+        }
+        if [settings::FIRST, settings::UNISON, settings::LRCLIB, settings::YOUTUBE, settings::NETEASE].into_iter().any(changed) {
+            s.lyrics.clear();
+        }
+        let source = s.current().and_then(|t| match self.streams.get(&t.id) {
+            Some((Stream::Ready(source), _)) => Some(source.clone()),
+            _ => None,
+        });
+        let cover = s.current().and_then(large_cover).filter(|_| changed(settings::HIDE_COVERS));
+        let smart = changed(settings::SMART);
+        if smart {
+            s.unmix();
+        }
+        drop(s);
+        if let Some(source) = source {
+            output::volume(volume(&self.settings, &source));
+        }
+        if let Some(url) = cover {
+            self.cover(url);
+        }
+        if smart {
+            self.mix();
+        }
+    }
+
+    /// Ask for songs like song `id`.
+    fn like(&self, id: String, then: fn(String, Result<Vec<Track>, String>) -> Cmd) {
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let songs = api.radio(&id).await.map_err(|e| message(&e));
+            let _ = tx.send(then(id, songs));
+        });
+    }
+
+    /// Smart shuffle: songs like the playing one are looked for, to mix in.
+    fn mix(&self) {
+        let s = self.state.lock().unwrap();
+        if let Some(t) = s.current().filter(|_| s.unshuffled.is_some() && self.settings.on(settings::SMART)) {
+            self.like(t.id.clone(), Cmd::Mixed);
+        }
+    }
+
+    /// Play on from where the last start of the app left off.
+    fn pick_up(&mut self) {
+        let s = self.state.lock().unwrap();
+        let (index, at) = (s.index, s.position);
+        drop(s);
+        self.go_from(index, at);
     }
 
     fn step(&mut self) {
@@ -579,11 +881,16 @@ impl Engine {
 
     /// Play the queue's song `index` from its start.
     fn go(&mut self, index: usize) {
+        self.go_from(index, 0.0);
+    }
+
+    fn go_from(&mut self, index: usize, at: f64) {
         self.retried = false;
         let mut s = self.state.lock().unwrap();
         let Some(track) = s.queue.get(index).cloned() else { return };
         s.index = index;
-        s.position = 0.0;
+        s.position = at;
+        s.played.insert(track.id.clone());
         s.length = track.duration.unwrap_or(0).into();
         let unrated = s.signed_in && !s.ratings.contains_key(&track.id);
         drop(s);
@@ -602,7 +909,9 @@ impl Engine {
         if let Some(url) = large_cover(&track) {
             self.cover(url);
         }
-        self.begin(track.id, 0.0);
+        self.begin(track.id, at);
+        self.noted = Instant::now();
+        settings::keep("queue", &self.state.lock().unwrap().written());
     }
 
     /// Start song `id` at `at` seconds, now if its stream is known, else once it is.
@@ -618,6 +927,7 @@ impl Engine {
         match known {
             Some(source) => {
                 self.waiting = None;
+                output::volume(volume(&self.settings, &source));
                 output::load(self.load, &source, at);
             }
             None => {
@@ -643,6 +953,9 @@ impl Engine {
     }
 
     fn cover(&mut self, url: String) {
+        if self.settings.on(settings::HIDE_COVERS) {
+            return;
+        }
         let mut s = self.state.lock().unwrap();
         let playing = s.current().and_then(large_cover).as_deref() == Some(&*url);
         s.covers.entry(url.clone()).or_insert(None);
@@ -659,6 +972,17 @@ impl Engine {
             let _ = tx.send(Cmd::Fetched(url, image));
         });
     }
+}
+
+fn sound(s: &Settings) -> Sound {
+    Sound { speed: settings::SPEEDS[s.get(settings::SPEED)], keep_pitch: s.on(settings::PITCH), fade: s.on(settings::PAUSE_FADE) }
+}
+
+/// How loud a song plays, 0 to 1. Apple's player turns songs down, never up.
+fn volume(s: &Settings, source: &Source) -> f32 {
+    // Aeri's levels, in dB over YouTube's.
+    let level = [None, Some(3.0), Some(0.0), Some(-5.0)][s.get(settings::LOUDNESS)];
+    level.zip(source.loudness).map_or(1.0, |(level, loudness): (f32, f32)| 10f32.powf((level - loudness).min(0.0) / 20.0))
 }
 
 pub fn large_cover(t: &Track) -> Option<String> {
@@ -683,7 +1007,7 @@ mod tests {
         let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         host.set_nonblocking(true).unwrap();
         let url = format!("http://{}/cover", host.local_addr().unwrap());
-        let player = Player::start(egui::Context::default()).unwrap();
+        let player = Player::start(egui::Context::default(), Settings::load()).unwrap();
         player.state().covers.insert(url.clone(), None);
         player.send(Cmd::Cover(url));
         let start = Instant::now();
@@ -693,24 +1017,90 @@ mod tests {
         }
     }
 
+    fn songs(ids: std::ops::Range<usize>) -> Vec<Track> {
+        ids.map(|i| Track { id: i.to_string(), album: Some("LP".into()), ..Default::default() }).collect()
+    }
+
+    fn ids(songs: &[Track]) -> Vec<usize> {
+        songs.iter().map(|t| t.id.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn an_albums_played_songs_stay_behind() {
+        let mut s = State { queue: songs(0..20), index: 2, played: ["0", "1", "2"].map(String::from).into(), ..Default::default() };
+        s.shuffle(true, true);
+        assert!(s.index == 2 && ids(&s.queue[..3]) == [0, 1, 2] && s.queue.len() == 20);
+        s.shuffle(false, true);
+        assert!(s.index == 2 && s.queue == songs(0..20));
+    }
+
+    #[test]
+    fn mixes_in_one_after_every_three_and_takes_them_out() {
+        let mut s = State { queue: songs(0..8), ..Default::default() };
+        s.mix(songs(100..110));
+        assert_eq!(s.queue.len(), 8, "only while shuffled");
+        s.shuffle(true, false);
+        s.mix(songs(5..103));
+        let mixed: Vec<usize> = ids(&s.queue).iter().enumerate().filter(|(_, id)| **id >= 8).map(|(i, _)| i).collect();
+        assert_eq!(mixed, [4, 8]);
+        // The one playing stays when they go, and when the shuffle does.
+        s.index = 4;
+        s.unmix();
+        assert!(s.queue.len() == 9 && s.queue[4].id == "8");
+        s.shuffle(false, false);
+        assert!(s.index == 0 && ids(&s.queue) == [8, 0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn hides_all_but_the_playing_song() {
+        let mut settings = Settings::load();
+        for id in ["0", "2", "3"] {
+            settings.hidden_songs.push((id.into(), String::new()));
+        }
+        let mut s = State { queue: songs(0..5), index: 2, ..Default::default() };
+        s.hide(&settings);
+        assert!(ids(&s.queue) == [1, 2, 4] && s.index == 1);
+    }
+
+    #[test]
+    fn the_queue_comes_back() {
+        let mut s = State { queue: songs(0..5), index: 3, position: 41.5, ..Default::default() };
+        s.shuffle(true, false);
+        let mut back = State::default();
+        back.read(&s.written());
+        assert!(back.queue == s.queue && back.index == s.index && back.position == 41.5 && back.unshuffled == s.unshuffled);
+        back.read(&Value::Null);
+        assert!(back.queue.is_empty() && back.index == 0);
+    }
+
+    #[test]
+    fn songs_are_only_turned_down() {
+        let mut settings = Settings::load();
+        let at = |settings: &Settings, loudness| volume(settings, &Source { loudness, ..Default::default() });
+        assert!((at(&settings, Some(6.0)) - 0.501).abs() < 0.001);
+        assert_eq!([at(&settings, Some(-4.0)), at(&settings, None)], [1.0, 1.0]);
+        settings.set(settings::LOUDNESS, 0);
+        assert_eq!(at(&settings, Some(6.0)), 1.0);
+    }
+
     #[test]
     fn shuffling_keeps_the_song_and_the_order() {
         let queue: Vec<Track> = (0..30).map(|i| Track { id: i.to_string(), ..Default::default() }).collect();
         let mut s = State { queue: queue.clone(), index: 7, ..Default::default() };
-        s.shuffle(true);
+        s.shuffle(true, false);
         assert!(s.index == 0 && s.current() == Some(&queue[7]) && s.queue[1..] != queue[1..]);
         let mut same = s.queue.clone();
         same.sort_by_key(|t| t.id.parse::<u32>().unwrap());
         assert_eq!(same, queue);
         s.index = 4;
         let playing = s.current().cloned();
-        s.shuffle(false);
+        s.shuffle(false, false);
         assert!(s.queue == queue && s.current().cloned() == playing && s.unshuffled.is_none());
         s.index = 29;
         assert_eq!(s.next(), None);
         s.repeat = Repeat::All;
         assert_eq!(s.next(), Some(0));
-        State::default().shuffle(true);
+        State::default().shuffle(true, false);
 
         // A radio leads with the song it's for.
         s.index = 3;

@@ -1,5 +1,6 @@
 //! The pieces every screen is made of: Aeri's fonts, colors, icons and rows that swipe.
 
+use crate::settings::{FONT, LYRICS_FONT, Settings};
 use egui::{Align2, Color32, FontFamily, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(0x0c, 0x0a, 0x0e);
@@ -28,6 +29,11 @@ pub const THUMB_DOWN: &str = "\u{e189}";
 pub const DISC: &str = "\u{e494}";
 pub const GEAR: &str = "\u{e154}";
 pub const MIC: &str = "\u{e349}";
+pub const CHECK: &str = "\u{e06c}";
+pub const MORE: &str = "\u{e0b7}";
+pub const RIGHT: &str = "\u{e06f}";
+pub const PLAY: &str = "\u{e13c}";
+pub const VOLUME: &str = "\u{e1ab}";
 pub const NOTE: &str = "\u{e122}";
 pub const SPARKLES: &str = "\u{e412}";
 
@@ -50,14 +56,19 @@ const FONTS: [[&[u8]; 3]; 3] = [
     [include_bytes!("../../assets/fonts/DMSans-Regular.ttf"), include_bytes!("../../assets/fonts/DMSans-SemiBold.ttf"), include_bytes!("../../assets/fonts/DMSans-Bold.ttf")],
 ];
 
-/// Write in font number `font`.
-pub fn fonts(ctx: &egui::Context, font: usize) {
+/// Write in the fonts chosen.
+pub fn fonts(ctx: &egui::Context, settings: &Settings) {
+    let font = settings.get(FONT);
+    let lyrics = settings.get(LYRICS_FONT).checked_sub(1).unwrap_or(font);
     let mut fonts = egui::FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     for (family, name, bytes) in [
         (FontFamily::Proportional, "regular", FONTS[font][0]),
         (FontFamily::Name("semibold".into()), "semibold", FONTS[font][1]),
         (FontFamily::Name("bold".into()), "bold", FONTS[font][2]),
+        (FontFamily::Name("lyrics regular".into()), "lyrics regular", FONTS[lyrics][0]),
+        (FontFamily::Name("lyrics semibold".into()), "lyrics semibold", FONTS[lyrics][1]),
+        (FontFamily::Name("lyrics bold".into()), "lyrics bold", FONTS[lyrics][2]),
         (FontFamily::Name("icons".into()), "lucide", &include_bytes!("../../assets/fonts/lucide.ttf")[..]),
     ] {
         fonts.font_data.insert(name.into(), egui::FontData::from_static(bytes).into());
@@ -76,6 +87,11 @@ pub fn semibold(size: f32) -> FontId {
 
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+/// One of the lyrics' own fonts, such as "lyrics bold".
+pub fn named(size: f32, family: &str) -> FontId {
+    FontId::new(size, FontFamily::Name(family.into()))
 }
 
 pub fn icon(size: f32) -> FontId {

@@ -1,54 +1,126 @@
-//! What the listener chose in Settings, kept in a file by the options' names.
+//! What the listener chose in Settings, kept in a file by the options' names. The settings,
+//! their words and their categories are Aeri's (ytm-rs, GPL-3.0), as far as a phone has them.
 
 use std::path::PathBuf;
 
 use egui::Color32;
 use serde_json::{Value, json};
 
+use crate::yt::Track;
+
+/// How a setting is changed.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Control {
+    /// Its options are "Off" and "On".
+    Switch,
+    /// One of a few, or of many in a row that swipes.
+    Pick,
+    /// Less and more, either side of the option chosen.
+    Step,
+    Colors,
+}
+
 /// A setting: its name in the file, its options, and the one to start with.
 pub struct Setting {
     key: &'static str,
     pub title: &'static str,
+    pub about: &'static str,
+    pub control: Control,
     pub options: &'static [&'static str],
     start: usize,
 }
 
-pub const ACCENT: usize = 0;
-pub const BACKDROP: usize = 1;
-pub const BRIGHTNESS: usize = 2;
-pub const FONT: usize = 3;
-pub const SIZE: usize = 4;
-pub const HIGHLIGHT: usize = 5;
-pub const WEIGHT: usize = 6;
-pub const WAVE: usize = 7;
-pub const GLOW: usize = 8;
-pub const DELAY: usize = 9;
-pub const TRANSLATION: usize = 10;
-pub const LATIN: usize = 11;
-pub const NETEASE: usize = 12;
+macro_rules! settings {
+    ($($name:ident = $key:literal, $title:literal, $about:literal, $control:ident, $options:expr, $start:literal;)*) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        enum Place { $($name),* }
+        $(pub const $name: usize = Place::$name as usize;)*
+        pub const ALL: &[Setting] = &[$(Setting { key: $key, title: $title, about: $about, control: Control::$control, options: $options, start: $start }),*];
+    };
+}
 
-pub const ALL: [Setting; 13] = [
-    Setting { key: "accent", title: "Accent color", options: &["From the cover", "Red", "Orange", "Green", "Blue", "Purple", "Pink"], start: 0 },
-    Setting { key: "background", title: "Background", options: &["Moving", "Still", "Plain"], start: 0 },
-    Setting { key: "brightness", title: "Background brightness", options: &["Dark", "Normal", "Bright"], start: 1 },
-    Setting { key: "font", title: "Font", options: &["Inter", "Figtree", "DM Sans"], start: 0 },
-    Setting { key: "lyrics_size", title: "Text size", options: &["Small", "Medium", "Large"], start: 1 },
-    Setting { key: "lyrics_timing", title: "Highlight", options: &["Word by word", "Whole lines", "Plain text"], start: 0 },
-    Setting { key: "lyrics_weight", title: "Text weight", options: &["Regular", "Semibold", "Bold"], start: 2 },
-    Setting { key: "lyrics_wave", title: "Letters rise as they're sung", options: &["Off", "On"], start: 1 },
-    Setting { key: "lyrics_glow", title: "Sung words glow", options: &["Off", "On"], start: 1 },
-    Setting { key: "lyrics_delay", title: "Timing, in seconds", options: &["-0.5", "-0.2", "0", "+0.2", "+0.5"], start: 2 },
-    Setting { key: "lyrics_translation", title: "Translation", options: &LANGUAGE_NAMES, start: 0 },
-    Setting { key: "lyrics_latin", title: "Other alphabets in Latin letters", options: &["Off", "Under", "Instead"], start: 0 },
-    Setting { key: "lyrics_netease", title: "Also search NetEase Cloud Music", options: &["Off", "On"], start: 0 },
-];
+const ONOFF: &[&str] = &["Off", "On"];
 
-/// How much later the lyrics come, by the option chosen: Bluetooth speakers play late.
-pub const DELAYS: [f64; 5] = [-0.5, -0.2, 0.0, 0.2, 0.5];
+settings! {
+    AUTOPLAY = "autoplay", "Autoplay", "Keep playing similar songs when the queue ends.", Switch, ONOFF, 1;
+    PICK_UP = "pick_up_queue", "Bring back the queue", "Open the app with the last queue, paused where you left it.", Switch, ONOFF, 1;
+    RESUME = "resume_on_open", "Resume playback when the app opens", "Play the last song on from where you left it.", Switch, ONOFF, 0;
+    UNPLAYED = "shuffle_unplayed_albums", "Shuffle only unplayed album tracks", "When you turn on shuffle during an album, only tracks that haven't started playing in this queue are shuffled next.", Switch, ONOFF, 0;
+    SMART = "smart_shuffle", "Smart shuffle", "While shuffling, songs like the one playing are mixed in, one after every three. They go again when shuffle is switched off.", Switch, ONOFF, 0;
+    AWAKE = "keep_screen_on", "Keep the screen on while music plays", "The phone doesn't lock by itself while a song plays and the app is open.", Switch, ONOFF, 0;
+
+    LOUDNESS = "normalization", "Volume normalization", "Turns loud songs down to one level: Loud leaves them louder, Quiet evens out more of them. Quiet songs aren't turned up.", Pick, &["Off", "Loud", "Normal", "Quiet"], 2;
+    PAUSE_FADE = "fade_pause", "Fade when pausing", "Turn the music down when you pause, and back up when you play again, over a fifth of a second.", Switch, ONOFF, 1;
+    SPEED = "speed", "Speed", "", Step, &["0.5×", "0.75×", "0.9×", "1×", "1.1×", "1.25×", "1.5×", "1.75×", "2×"], 3;
+    PITCH = "keep_pitch", "Keep the pitch", "Faster or slower without sounding higher or lower. Off, the pitch changes with the speed, like a record.", Switch, ONOFF, 1;
+
+    HIGHLIGHT = "lyrics_timing", "Highlight", "", Pick, &["Word by word", "Whole lines", "Plain text"], 0;
+    SIZE = "lyrics_size", "Text size", "", Pick, &["Small", "Medium", "Large"], 1;
+    WEIGHT = "lyrics_weight", "Text weight", "", Pick, &["Regular", "Semibold", "Bold"], 2;
+    LYRICS_FONT = "lyrics_font", "Lyrics font", "", Pick, &["App's font", "Inter", "Figtree", "DM Sans"], 0;
+    WAVE = "lyrics_wave", "Letters rise as they're sung", "", Switch, ONOFF, 1;
+    GLOW = "lyrics_glow", "Sung words glow", "", Switch, ONOFF, 1;
+    DELAY = "lyrics_delay", "Lyrics timing", "In seconds. More brings the lyrics later, for Bluetooth speakers that play late.", Step, &["-1", "-0.9", "-0.8", "-0.7", "-0.6", "-0.5", "-0.4", "-0.3", "-0.2", "-0.1", "0", "+0.1", "+0.2", "+0.3", "+0.4", "+0.5", "+0.6", "+0.7", "+0.8", "+0.9", "+1"], 10;
+    TRANSLATION = "lyrics_translation", "Translation", "Shown under each line. The lyrics are sent to Unison or Google to be translated.", Pick, &LANGUAGE_NAMES, 0;
+    LATIN = "lyrics_latin", "Other alphabets in Latin letters", "", Pick, &["Off", "Under", "Instead"], 0;
+    EXTRA_SIZE = "lyrics_extra_size", "Translation and Latin letters' size", "", Pick, &["Small", "Medium", "Large"], 1;
+    FIRST = "lyrics_first", "Lyrics to show first", "Best takes the ones timed by word before the ones timed by line.", Pick, &["Best", "Unison", "LRCLIB", "YouTube"], 0;
+    UNISON = "lyrics_unison", "Search Unison", "", Switch, ONOFF, 1;
+    LRCLIB = "lyrics_lrclib", "Search LRCLIB", "", Switch, ONOFF, 1;
+    YOUTUBE = "lyrics_youtube", "Search YouTube Music", "", Switch, ONOFF, 1;
+    NETEASE = "lyrics_netease", "Search NetEase Cloud Music", "", Switch, ONOFF, 0;
+
+    EXPLICIT = "hide_explicit", "Hide explicit songs", "Leave songs marked E out of lists, search, the queue and autoplay. Ones already playing finish.", Switch, ONOFF, 0;
+    RESTRICTED = "restricted", "Restricted Mode", "YouTube leaves out songs and videos it finds mature.", Switch, ONOFF, 0;
+    DISLIKE = "dislike_button", "Dislike button in the player", "", Switch, ONOFF, 1;
+    DISLIKE_SKIPS = "dislike_skips", "Dislike skips to the next song", "Once YouTube Music has taken the dislike.", Switch, ONOFF, 0;
+
+    ACCENT = "accent", "Accent color", "", Colors, &["From the cover", "Red", "Orange", "Green", "Blue", "Purple", "Pink"], 0;
+
+    FONT = "font", "Font", "", Pick, &["Inter", "Figtree", "DM Sans"], 0;
+    BACKDROP = "background", "Background", "", Pick, &["Moving", "Still", "Plain"], 0;
+    DRIFT = "background_speed", "Background speed", "", Step, &["25%", "50%", "75%", "100%", "150%", "200%", "300%"], 3;
+    BRIGHTNESS = "brightness", "Background brightness", "", Pick, &["Dark", "Normal", "Bright"], 1;
+    DIM_BRIGHT = "dim_bright", "Dim bright covers", "Darkens the background when the album art is bright, so the lyrics and titles over it stay easy to read.", Switch, ONOFF, 1;
+    HIDE_COVERS = "hide_covers", "Hide cover art", "Leave every cover as a plain tile and load none.", Switch, ONOFF, 0;
+    MOTION = "animation_speed", "Animation speed", "How fast Now playing opens and its lists move.", Pick, &["Off", "Slow", "Normal", "Fast"], 2;
+    TIME_LEFT = "time_left", "Show the time left", "At the end of the progress bar, in place of the song's length.", Switch, ONOFF, 0;
+
+    START = "open_on", "Open on", "The page the app starts on.", Pick, &["Home", "Search", "Library"], 0;
+    COUNTRY = "country", "Country", "Whose charts and suggestions YouTube Music shows. Automatic goes by your internet connection, as new releases always do.", Pick, &COUNTRY_NAMES, 0;
+    HISTORY = "history", "Keep listening history", "Notes the songs you play. It stays on this phone and isn't sent anywhere.", Switch, ONOFF, 1;
+}
+
+/// How fast a song plays, by the option chosen.
+pub const SPEEDS: [f32; 9] = [0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+/// The background's, of its own.
+pub const DRIFTS: [f64; 7] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
 
 const LANGUAGE_NAMES: [&str; 13] = ["Off", "English", "Filipino", "Spanish", "Portuguese", "French", "German", "Italian", "Indonesian", "Vietnamese", "Japanese", "Korean", "Chinese"];
 /// The languages after "Off", as translators call them.
 pub const LANGUAGES: [&str; 12] = ["en", "tl", "es", "pt", "fr", "de", "it", "id", "vi", "ja", "ko", "zh-CN"];
+
+/// Languages lyrics come in, for those left as they are.
+pub const LYRICS_IN: [(&str, &str); 14] = [
+    ("English", "en"),
+    ("Filipino", "tl"),
+    ("Spanish", "es"),
+    ("Portuguese", "pt"),
+    ("French", "fr"),
+    ("German", "de"),
+    ("Italian", "it"),
+    ("Japanese", "ja"),
+    ("Korean", "ko"),
+    ("Chinese", "zh"),
+    ("Russian", "ru"),
+    ("Arabic", "ar"),
+    ("Hindi", "hi"),
+    ("Thai", "th"),
+];
+
+const COUNTRY_NAMES: [&str; 21] = ["Automatic", "United States", "Philippines", "United Kingdom", "Canada", "Australia", "India", "Indonesia", "Malaysia", "Singapore", "Thailand", "Vietnam", "Japan", "South Korea", "Taiwan", "Germany", "France", "Spain", "Italy", "Brazil", "Mexico"];
+/// Those after "Automatic".
+const COUNTRIES: [&str; 20] = ["US", "PH", "GB", "CA", "AU", "IN", "ID", "MY", "SG", "TH", "VN", "JP", "KR", "TW", "DE", "FR", "ES", "IT", "BR", "MX"];
 
 /// The accents after "From the cover", light enough to read on the dark screens.
 pub const ACCENTS: [Color32; 6] = [
@@ -63,64 +135,196 @@ pub const ACCENTS: [Color32; 6] = [
 /// Aeri's own two looks: a name, its accent and its background.
 pub const THEMES: [(&str, usize, usize); 2] = [("Aeri", 0, 0), ("Classic", 1, 2)];
 
-/// The option chosen for each of `ALL`, by its place.
-pub struct Settings([usize; ALL.len()]);
+/// The option chosen for each of `ALL`, by its place, and the lists kept with them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    chosen: [usize; ALL.len()],
+    /// By ID, with the name to show.
+    pub hidden_artists: Vec<(String, String)>,
+    pub hidden_songs: Vec<(String, String)>,
+    /// Languages lyrics aren't put in Latin letters from, and not translated from.
+    pub no_latin: Vec<String>,
+    pub no_translation: Vec<String>,
+    /// The channel picked in place of the sign-in's own: its page ID, or none for the
+    /// Google account's.
+    pub channel: Option<Option<String>>,
+}
 
 impl Settings {
     pub fn load() -> Self {
-        let saved = file().and_then(|f| std::fs::read(f).ok());
-        Self::read(&saved.and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default())
+        Self::read(&kept("settings"))
     }
 
     /// An option this version doesn't have is left at the one to start with.
     fn read(saved: &Value) -> Self {
-        Self(ALL.map(|s| s.options.iter().position(|o| saved[s.key] == *o).unwrap_or(s.start)))
-    }
-
-    fn written(&self) -> Value {
-        ALL.iter().zip(self.0).map(|(s, i)| (s.key.to_owned(), json!(s.options[i]))).collect::<serde_json::Map<_, _>>().into()
-    }
-
-    pub fn get(&self, setting: usize) -> usize {
-        self.0[setting]
-    }
-
-    pub fn set(&mut self, setting: usize, option: usize) {
-        self.0[setting] = option;
-        let Some(file) = file() else { return };
-        let saved = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, self.written().to_string()));
-        if let Err(e) = saved {
-            log::warn!("couldn't keep the settings: {e}");
+        let mut chosen = [0; ALL.len()];
+        for (at, s) in chosen.iter_mut().zip(ALL) {
+            *at = s.options.iter().position(|o| saved[s.key] == *o).unwrap_or(s.start);
+        }
+        let list = |key: &str| saved[key].as_array().cloned().unwrap_or_default();
+        let named = |key: &str| list(key).iter().filter_map(|v| Some((v[0].as_str()?.to_owned(), v[1].as_str()?.to_owned()))).collect();
+        let codes = |key: &str| list(key).iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        Self {
+            chosen,
+            hidden_artists: named("hidden_artists"),
+            hidden_songs: named("hidden_songs"),
+            no_latin: codes("lyrics_no_latin"),
+            no_translation: codes("lyrics_no_translation"),
+            channel: saved["channel"].as_str().map(|id| Some(id.to_owned()).filter(|id| !id.is_empty())),
         }
     }
 
+    fn written(&self) -> Value {
+        let mut v: serde_json::Map<_, _> = ALL.iter().zip(self.chosen).map(|(s, i)| (s.key.to_owned(), json!(s.options[i]))).collect();
+        for (key, list) in [("hidden_artists", &self.hidden_artists), ("hidden_songs", &self.hidden_songs)] {
+            v.insert(key.into(), json!(list));
+        }
+        for (key, list) in [("lyrics_no_latin", &self.no_latin), ("lyrics_no_translation", &self.no_translation)] {
+            v.insert(key.into(), json!(list));
+        }
+        if let Some(channel) = &self.channel {
+            v.insert("channel".into(), json!(channel.as_deref().unwrap_or_default()));
+        }
+        v.into()
+    }
+
+    pub fn get(&self, setting: usize) -> usize {
+        self.chosen[setting]
+    }
+
+    pub fn on(&self, setting: usize) -> bool {
+        self.chosen[setting] == 1
+    }
+
+    /// `save` keeps it.
+    pub fn set(&mut self, setting: usize, option: usize) {
+        self.chosen[setting] = option;
+    }
+
+    pub fn save(&self) {
+        keep("settings", &self.written());
+    }
+
+    /// As text to keep elsewhere. The channel stays: it's this phone's sign-in's.
+    pub fn export(&self) -> String {
+        format!("{:#}", Self { channel: None, ..self.clone() }.written())
+    }
+
+    /// What `export` gave, if that's what this is.
+    pub fn import(&self, text: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(text.trim()).ok()?;
+        ALL.iter().any(|s| v[s.key].is_string()).then(|| Self { channel: self.channel.clone(), ..Self::read(&v) })
+    }
+
+    /// Every setting as it started; what's hidden and the channel stay.
+    pub fn reset(&mut self) {
+        self.chosen = Self::read(&Value::Null).chosen;
+        self.no_latin.clear();
+        self.no_translation.clear();
+    }
+
     pub fn accent(&self) -> Option<Color32> {
-        self.0[ACCENT].checked_sub(1).map(|i| ACCENTS[i])
+        self.get(ACCENT).checked_sub(1).map(|i| ACCENTS[i])
+    }
+
+    /// None for wherever the phone is.
+    pub fn country(&self) -> Option<&'static str> {
+        self.get(COUNTRY).checked_sub(1).map(|i| COUNTRIES[i])
+    }
+
+    /// Seconds later the lyrics come.
+    pub fn delay(&self) -> f64 {
+        (self.get(DELAY) as f64 - 10.0) / 10.0
+    }
+
+    /// How long an animation of so many seconds takes.
+    pub fn motion(&self, seconds: f32) -> f32 {
+        seconds * [0.0, 2.0, 1.0, 0.5][self.get(MOTION)]
+    }
+
+    /// Whether this song is left out of what's listed and played.
+    pub fn hides(&self, t: &Track) -> bool {
+        (t.explicit && self.on(EXPLICIT)) || self.hidden_songs.iter().any(|(id, _)| *id == t.id) || t.artist_id.as_ref().is_some_and(|id| self.hides_artist(id))
+    }
+
+    pub fn hides_artist(&self, id: &str) -> bool {
+        self.hidden_artists.iter().any(|(hidden, _)| hidden == id)
+    }
+
+    /// What decides which songs show.
+    pub fn same_songs(&self, other: &Self) -> bool {
+        let what = |s: &Self| (s.get(EXPLICIT), s.get(RESTRICTED), s.get(COUNTRY));
+        what(self) == what(other) && self.hidden_artists == other.hidden_artists && self.hidden_songs == other.hidden_songs
     }
 }
 
-fn file() -> Option<PathBuf> {
-    // Tests start afresh and leave the real file alone.
+fn file(name: &str) -> Option<PathBuf> {
+    // Tests start afresh and leave the real files alone.
     if cfg!(test) {
         return None;
     }
     let folder = if cfg!(target_os = "ios") { "Library/Application Support" } else { ".ytm-mobile" };
-    Some(std::env::home_dir()?.join(folder).join("settings.json"))
+    Some(std::env::home_dir()?.join(folder).join(name).with_extension("json"))
+}
+
+/// What `keep` wrote under this name; null when there's none.
+pub fn kept(name: &str) -> Value {
+    file(name).and_then(|f| std::fs::read(f).ok()).and_then(|s| serde_json::from_slice(&s).ok()).unwrap_or_default()
+}
+
+pub fn keep(name: &str, what: &Value) {
+    let Some(file) = file(name) else { return };
+    let saved = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, what.to_string()));
+    if let Err(e) = saved {
+        log::warn!("couldn't keep the {name}: {e}");
+    }
 }
 
 #[cfg(test)]
-#[test]
-fn settings_come_back_by_name() {
-    assert_eq!([ACCENTS.len() + 1, LANGUAGES.len() + 1, DELAYS.len()], [ACCENT, TRANSLATION, DELAY].map(|s| ALL[s].options.len()));
-    let mut s = Settings::read(&Value::Null);
-    s.set(FONT, 2);
-    s.set(ACCENT, 1);
-    let mut file = s.written();
-    assert_eq!(Settings::read(&file).0, s.0);
-    file["font"] = json!("Gone");
-    file["accent"] = json!(7);
-    assert_eq!(Settings::read(&file).0, Settings::read(&Value::Null).0);
-    assert_eq!(Settings::read(&Value::Null).0, [0, 0, 1, 0, 1, 0, 2, 1, 1, 2, 0, 0, 0]);
-    // Lyrics set to plain text before words lit up stay so.
-    assert_eq!(Settings::read(&json!({"lyrics_timing": "Plain text"})).get(HIGHLIGHT), 2);
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_come_back_by_name() {
+        assert_eq!([ACCENTS.len() + 1, LANGUAGES.len() + 1, COUNTRIES.len() + 1, SPEEDS.len(), DRIFTS.len(), 21], [ACCENT, TRANSLATION, COUNTRY, SPEED, DRIFT, DELAY].map(|s| ALL[s].options.len()));
+        assert!(ALL.iter().all(|s| s.start < s.options.len() && (s.control == Control::Switch) == (s.options == ONOFF)));
+        let new = Settings::read(&Value::Null);
+        assert!(new.delay() == 0.0 && SPEEDS[new.get(SPEED)] == 1.0 && DRIFTS[new.get(DRIFT)] == 1.0 && new.country().is_none());
+        let mut s = new.clone();
+        s.set(FONT, 2);
+        s.set(ACCENT, 1);
+        s.hidden_artists.push(("UC1".into(), "Someone".into()));
+        s.no_latin.push("ja".into());
+        s.channel = Some(None);
+        let mut file = s.written();
+        assert_eq!(Settings::read(&file), s);
+        file["font"] = json!("Gone");
+        file["accent"] = json!(7);
+        assert_eq!(Settings::read(&file).chosen, new.chosen);
+        // What versions before this one wrote.
+        let old = Settings::read(&json!({"lyrics_timing": "Plain text", "lyrics_delay": "+0.2"}));
+        assert!(old.get(HIGHLIGHT) == 2 && old.delay() == 0.2);
+    }
+
+    #[test]
+    fn settings_travel_as_text() {
+        let mut s = Settings::read(&Value::Null);
+        s.set(SPEED, 5);
+        s.channel = Some(Some("900".into()));
+        let there = Settings::read(&Value::Null).import(&s.export()).unwrap();
+        assert!(there.get(SPEED) == 5 && there.channel.is_none());
+        assert!(["", "hello", "{}", "[1]"].iter().all(|t| s.import(t).is_none()));
+    }
+
+    #[test]
+    fn hides_what_it_should() {
+        let mut s = Settings::read(&Value::Null);
+        let t = Track { id: "a".into(), explicit: true, artist_id: Some("UC1".into()), ..Default::default() };
+        assert!(!s.hides(&t));
+        s.set(EXPLICIT, 1);
+        assert!(s.hides(&t) && !s.hides(&Track::default()));
+        s.set(EXPLICIT, 0);
+        s.hidden_artists.push(("UC1".into(), String::new()));
+        assert!(s.hides(&t));
+    }
 }

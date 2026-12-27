@@ -34,9 +34,9 @@ pub fn look(words: bool, wave: bool, glow: bool) -> &'static LyricStyle {
 
 pub fn weighted(weight: Weight, size: f32) -> FontId {
     match weight {
-        Weight::Light | Weight::Regular | Weight::Medium => regular(size),
-        Weight::Semibold => super::semibold(size),
-        Weight::Bold | Weight::ExtraBold => super::bold(size),
+        Weight::Light | Weight::Regular | Weight::Medium => super::named(size, "lyrics regular"),
+        Weight::Semibold => super::named(size, "lyrics semibold"),
+        Weight::Bold | Weight::ExtraBold => super::named(size, "lyrics bold"),
     }
 }
 
