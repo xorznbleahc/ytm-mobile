@@ -128,7 +128,7 @@ pub struct App {
     menu: bool,
     /// Where music videos show.
     film: film::Screen,
-    /// A video fills the screen, and when that was last touched.
+    /// A video or the lyrics have the screen to themselves, and when that was last touched.
     full: bool,
     touched: f64,
     /// Where the finger holds the progress bar, 0 to 1.
@@ -829,12 +829,7 @@ impl App {
         let end = rect.right() - 12.0 - TOUCH * 2.0;
         let (x, width) = (cover.right() + 12.0, end - cover.right() - 20.0);
         line(ui, pos2(x, rect.center().y - 9.0), width, &track.title, semibold(15.0), ink());
-        // A note is always newer than the error.
-        let (under, color) = match (&s.error, &s.note) {
-            (_, Some(n)) => (n.as_str(), soft()),
-            (Some(e), _) => (e.as_str(), ERROR),
-            _ => (track.artists.as_str(), soft()),
-        };
+        let (under, color) = under_title(s, track);
         line(ui, pos2(x, rect.center().y + 10.0), width, under, regular(13.0), color);
         self.play_button(ui, s, pos2(end + TOUCH / 2.0, rect.center().y), 19.0);
         if button(ui, pos2(end + TOUCH * 1.5, rect.center().y), FORWARD, 21.0, ink(), "Next song") {
@@ -897,12 +892,15 @@ impl App {
             self.open = false;
         }
         let wide = wide(screen);
-        let was_full = std::mem::replace(&mut self.full, wide && s.picture && self.view == View::Cover);
-        if self.full {
-            if !was_full {
-                self.touched = ui.input(|i| i.time);
-            }
+        let full = wide && self.view == if s.picture { View::Cover } else { View::Lyrics };
+        if full && !std::mem::replace(&mut self.full, full) {
+            self.touched = ui.input(|i| i.time);
+        }
+        self.full = full;
+        if full && s.picture {
             return self.full_screen(ui, s, track, screen, area, sheet.clicked());
+        } else if full {
+            return self.sing_along(ui, s, track, area, sheet.clicked());
         }
         self.corners(ui, area);
         // Held sideways, the controls share the width with the cover, or with the list open.
@@ -1000,22 +998,7 @@ impl App {
     fn full_screen(&mut self, ui: &mut Ui, s: &mut State, track: &Track, screen: Rect, area: Rect, tapped: bool) {
         ui.painter().rect_filled(screen, 0, Color32::BLACK);
         self.picture(ui, s, track, screen, Rect::from_center_size(screen.center(), Vec2::splat(screen.height() * 0.6)));
-        let (now, held) = ui.input(|i| (i.time, i.pointer.primary_down()));
-        let up = !s.playing || s.loading || self.menu || self.seeking.is_some() || now - self.touched < CONTROLS_STAY;
-        if tapped {
-            self.touched = if up { f64::MIN } else { now };
-        } else if up && held {
-            self.touched = now;
-        }
-        let shown = ui.ctx().animate_bool_with_time(Id::unique("video controls"), up, self.settings.motion(0.2));
-        if shown == 0.0 {
-            return;
-        }
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(screen).id_salt("video controls"));
-        ui.multiply_opacity(shown);
-        if !up {
-            ui.disable();
-        }
+        let Some(mut ui) = self.over(ui, s, screen, tapped) else { return };
         let ui = &mut ui;
         ui.painter().rect_filled(screen, 0, shade(0.5));
         self.corners(ui, area);
@@ -1028,17 +1011,66 @@ impl App {
         self.transport(ui, s, screen.center(), 110.0);
         let bar = area.shrink2(vec2(24.0, 0.0));
         let y = area.bottom() - 32.0;
-        let (under, color) = match (&s.error, &s.note) {
-            (_, Some(n)) => (n.as_str(), soft()),
-            (Some(e), _) => (e.as_str(), ERROR),
-            _ => (track.artists.as_str(), soft()),
-        };
+        let (under, color) = under_title(s, track);
         line(ui, pos2(bar.left(), y - 58.0), bar.width(), &track.title, bold(20.0), ink());
         line(ui, pos2(bar.left(), y - 34.0), bar.width(), under, regular(14.0), color);
         self.progress(ui, s, Rect::from_center_size(pos2(bar.center().x, y), vec2(bar.width(), TOUCH)));
         if self.menu {
             self.song_menu(ui, track, screen, area.right_top() + vec2(-MARGIN, 50.0));
         }
+    }
+
+    /// The lyrics on a phone held sideways, with nothing but the cover and the song's name
+    /// beside them. A tap anywhere but on a line brings the controls up over the cover.
+    fn sing_along(&mut self, ui: &mut Ui, s: &mut State, track: &Track, area: Rect, tapped: bool) {
+        self.menu = false;
+        let side = (area.height() - 32.0 - 56.0).min(area.width() * 0.42);
+        let cover = Rect::from_min_size(area.min + vec2(24.0, (area.height() - side - 56.0) / 2.0), Vec2::splat(side));
+        let list = area.with_min_x(cover.right() + 24.0);
+        self.settled = std::mem::replace(&mut self.list, list) == list;
+        let heard = s.sounding().unwrap_or(track).clone();
+        self.lyrics(ui, s, &heard, list);
+        self.front(ui, s, track, cover);
+        line(ui, cover.left_bottom() + vec2(0.0, 25.0), side, &track.title, bold(18.0), ink());
+        let (under, color) = under_title(s, track);
+        line(ui, cover.left_bottom() + vec2(0.0, 47.0), side, under, regular(14.0), color);
+
+        let Some(mut ui) = self.over(ui, s, cover, tapped) else { return };
+        let ui = &mut ui;
+        ui.painter().rect_filled(cover, self.look.rounded(side), shade(0.6));
+        if button(ui, cover.left_top() + vec2(28.0, 28.0), DOWN, 26.0, ink(), "Close") {
+            self.open = false;
+        }
+        if button(ui, cover.right_top() + vec2(-76.0, 28.0), MIC, 21.0, self.accent, "Lyrics") {
+            self.view = View::Cover;
+        }
+        if button(ui, cover.right_top() + vec2(-28.0, 28.0), QUEUE, 21.0, ink(), "Up next") {
+            self.view = View::Queue;
+        }
+        self.transport(ui, s, cover.center(), side * 0.32);
+        self.progress(ui, s, Rect::from_center_size(pos2(cover.center().x, cover.bottom() - 42.0), vec2(side - 40.0, TOUCH)));
+    }
+
+    /// Where controls that come and go are drawn in `rect`: up while the song waits and for a
+    /// while after a touch, until a tap puts them away. None while they're away.
+    fn over(&mut self, ui: &mut Ui, s: &State, rect: Rect, tapped: bool) -> Option<Ui> {
+        let (now, held) = ui.input(|i| (i.time, i.pointer.primary_down()));
+        let up = !s.playing || s.loading || self.menu || self.seeking.is_some() || now - self.touched < CONTROLS_STAY;
+        if tapped {
+            self.touched = if up { f64::MIN } else { now };
+        } else if up && held {
+            self.touched = now;
+        }
+        let shown = ui.ctx().animate_bool_with_time(Id::unique("controls over"), up, self.settings.motion(0.2));
+        if shown == 0.0 {
+            return None;
+        }
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("controls over"));
+        ui.multiply_opacity(shown);
+        if !up {
+            ui.disable();
+        }
+        Some(ui)
     }
 
     /// Previous, play or pause, and next, `apart` from each other.
@@ -1114,30 +1146,26 @@ impl App {
         self.menu &= !away;
     }
 
-    /// The row at the bottom, where a thumb reaches: rate, radio, lyrics, up next.
+    /// The row at the bottom, where a thumb reaches: rate, radio, lyrics, up next. Its ends
+    /// are under Shuffle and Repeat.
     fn actions(&mut self, ui: &Ui, s: &State, row: Rect) {
-        let both = self.settings.on(DISLIKE);
-        let rate = row.with_max_x(row.left() + if both { 108.0 } else { 54.0 });
-        ui.painter().rect_filled(rate, 16, glass(0.12));
-        if both {
-            ui.painter().vline(rate.center().x, rate.shrink(14.0).y_range(), egui::Stroke::new(1.0, glass(0.25)));
-        }
-        for (x, glyph, rating, label) in [(27.0, THUMB_UP, Rating::Like, "Like"), (81.0, THUMB_DOWN, Rating::Dislike, "Dislike")].into_iter().take(1 + usize::from(both)) {
-            let color = if s.rating() == rating { self.accent } else { ink() };
-            if button(ui, pos2(rate.left() + x, row.center().y), glyph, 19.0, color, label) {
-                self.player.send(Cmd::Rate(rating));
+        let rates = [(THUMB_UP, Rating::Like, "Like"), (THUMB_DOWN, Rating::Dislike, "Dislike")];
+        let rates = &rates[..1 + usize::from(self.settings.on(DISLIKE))];
+        let step = (row.width() - 24.0) / (rates.len() + 2) as f32;
+        let at = |i: usize| row.left_center() + vec2(12.0 + step * i as f32, 0.0);
+        for (i, (glyph, rating, label)) in rates.iter().enumerate() {
+            let color = if s.rating() == *rating { self.accent } else { ink() };
+            if button(ui, at(i), glyph, 22.0, color, label) {
+                self.player.send(Cmd::Rate(*rating));
             }
         }
-        let step = (row.right() - rate.right()) / 3.0;
         for (i, (view, glyph, label)) in [(None, RADIO, "Radio"), (Some(View::Lyrics), MIC, "Lyrics"), (Some(View::Queue), QUEUE, "Up next")].into_iter().enumerate() {
-            let rect = Rect::from_min_size(pos2(rate.right() + 8.0 + step * i as f32, row.top()), vec2(step - 8.0, row.height()));
+            let at = at(rates.len() + i);
             let on = view == Some(self.view);
-            let (clicked, fill) = tap(ui, rect, "action", label, if on { ink() } else { glass(0.12) });
-            let color = if on { BACKGROUND } else { ink() };
-            ui.painter().rect_filled(rect, 16, fill);
-            ui.painter().text(rect.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, glyph, icon(17.0), color);
-            ui.painter().text(rect.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, label, semibold(11.0), color);
-            if clicked {
+            if on {
+                ui.painter().circle_filled(at + vec2(0.0, 19.0), 2.5, self.accent);
+            }
+            if button(ui, at, glyph, 22.0, if on { self.accent } else { ink() }, label) {
                 self.view = match view {
                     Some(_) if on => View::Cover,
                     Some(view) => view,
@@ -1372,6 +1400,15 @@ fn first_artist(artists: &str) -> &str {
 /// A label in the middle of a button's height, clear of the stripe at its left.
 fn line_in(ui: &Ui, rect: Rect, text: &str) {
     line(ui, rect.left_center() + vec2(18.0, 0.0), rect.width() - 28.0, text, semibold(14.0), ink());
+}
+
+/// What's said under the song's name, and its color. A note is always newer than the error.
+fn under_title<'a>(s: &'a State, track: &'a Track) -> (&'a str, Color32) {
+    match (&s.error, &s.note) {
+        (_, Some(n)) => (n, soft()),
+        (Some(e), _) => (e, ERROR),
+        _ => (&track.artists, soft()),
+    }
 }
 
 /// Whether the phone is held sideways.
@@ -1669,14 +1706,14 @@ mod tests {
         assert!(phone.app.open);
 
         // "Up next" at the bottom right, in place of the cover: its first song.
-        let up_next = pos2(393.0 - 60.0, 852.0 - 34.0);
+        let up_next = pos2(393.0 - 36.0, 852.0 - 34.0);
         phone.tap(up_next);
         phone.tap(pos2(150.0, TOP + ROW / 2.0));
         assert_eq!(phone.playing().as_deref(), Some("one"));
         phone.tap(up_next);
 
         // A like is for an account to give, and says so.
-        phone.tap(pos2(24.0 + 27.0, 852.0 - 34.0));
+        phone.tap(pos2(36.0, 852.0 - 34.0));
         assert!(phone.app.player.state().note.as_ref().is_some_and(|n| n.contains("Sign in")));
 
         phone.swipe(pos2(200.0, 200.0), pos2(200.0, 400.0));
@@ -1703,7 +1740,7 @@ mod tests {
         let at = phone.app.player.state().position;
         assert!((at - 100.0).abs() < 3.0, "seeked to {at}");
 
-        phone.tap(pos2(right - 40.0, 393.0 - 34.0));
+        phone.tap(pos2(right - 12.0, 393.0 - 34.0));
         assert!(phone.app.view == View::Queue);
         phone.tap(pos2(650.0, TOP + ROW * 1.5));
         assert_eq!(phone.playing().as_deref(), Some("two"));
@@ -1763,7 +1800,7 @@ mod tests {
         phone.app.player.state().lyrics.insert("one".into(), Some(Ok(sources.into())));
         phone.app.open = true;
         // Lyrics is between Radio and Up next.
-        phone.tap(pos2(253.0, 852.0 - 34.0));
+        phone.tap(pos2(276.0, 852.0 - 34.0));
         assert!(phone.app.view == View::Lyrics);
         let seek = |phone: &mut Phone, to| {
             phone.app.player.send(Cmd::Seek(to));
@@ -1788,6 +1825,49 @@ mod tests {
         assert_eq!(phone.app.picked["one"], Provider::LrclibPlain);
         phone.tap(sung);
         assert!((at(&phone) - further).abs() < 3.0);
+    }
+
+    /// Held sideways, the lyrics have the screen but for the cover. A tap on it puts the
+    /// controls away and brings them back; away, they can't be tapped.
+    #[test]
+    fn sideways_the_lyrics_are_left_alone() {
+        let mut phone = Phone::new();
+        phone.size = vec2(852.0, 393.0);
+        phone.app.player.send(Cmd::Play(vec![song("one"), song("two")], 0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let lines = (0..40).map(|i| Line { start: i * 5000, dur: 4500, text: "word0 word1".into(), ..Default::default() }).collect();
+        phone.app.player.state().lyrics.insert("one".into(), Some(Ok(vec![lyrics(Provider::LrclibWord, Sync::Line, lines)].into())));
+        (phone.app.open, phone.app.view) = (true, View::Lyrics);
+        let frames = |phone: &mut Phone, n| {
+            for _ in 0..n {
+                (phone.app.player.state().playing, phone.app.player.state().loading) = (true, false);
+                phone.frame(vec![]);
+            }
+        };
+        let touch = |phone: &mut Phone, at| {
+            phone.finger(TouchPhase::Start, at);
+            phone.finger(TouchPhase::End, at);
+            frames(phone, 20);
+        };
+        let up = |phone: &Phone| phone.time - phone.app.touched < CONTROLS_STAY;
+        let side = 393.0 - 32.0 - 56.0;
+        let (photo, queue) = (pos2(24.0 + side / 2.0, 16.0 + side * 0.3), pos2(24.0 + side - 28.0, 16.0 + 28.0));
+        frames(&mut phone, 20);
+        assert!(phone.app.full && up(&phone), "shown at first");
+        frames(&mut phone, 200);
+        assert!(!up(&phone), "gone by themselves");
+        touch(&mut phone, queue);
+        assert!(up(&phone) && phone.app.view == View::Lyrics, "the first tap only brings them up");
+        touch(&mut phone, photo);
+        assert!(!up(&phone), "put away");
+        // A line is still played from.
+        let from = phone.app.player.state().position;
+        touch(&mut phone, pos2(24.0 + side + 80.0, 393.0 * 0.6));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(phone.app.player.state().position > from + 3.0 && !up(&phone));
+        touch(&mut phone, photo);
+        touch(&mut phone, queue);
+        assert!(phone.app.view == View::Queue && !phone.app.full);
     }
 
     #[test]
