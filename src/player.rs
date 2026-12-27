@@ -35,6 +35,8 @@ const MAX_BOOST: f32 = 6.0;
 const PAIRED_WITHIN: Duration = Duration::from_secs(8);
 /// How often the queue and the place in it are written down while a song plays.
 const NOTED: Duration = Duration::from_secs(10);
+/// A song that plays this long (s) isn't being skipped over: its other version is got ready.
+const SETTLED: f64 = 2.0;
 /// A song counts as listened to after this many seconds.
 const HEARD: f64 = 5.0;
 const HISTORY_KEPT: usize = 200;
@@ -129,6 +131,16 @@ pub enum Repeat {
     One,
 }
 
+/// A picture to come.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Coming {
+    pub film: Film,
+    /// How much further on it is than the song (s).
+    pub offset: f64,
+    /// The load it comes with; 0 while it isn't asked for.
+    pub load: u64,
+}
+
 #[derive(Default)]
 pub struct State {
     pub results: Arc<Found>,
@@ -149,6 +161,10 @@ pub struct State {
     /// It plays with its moving picture, and that once it's known.
     pub picture: bool,
     pub film: Option<Film>,
+    /// The side picked is on its way; what played plays on until it's here.
+    pub turning: bool,
+    /// The music video's picture, got ready before the song turns to it.
+    pub coming: Option<Coming>,
     /// Its stream is being looked up.
     pub loading: bool,
     pub playing: bool,
@@ -193,6 +209,15 @@ impl State {
     /// Whether the playing song is there both as a song and as a video.
     pub fn both(&self) -> bool {
         self.current().is_some_and(|t| t.video || matches!(self.versions.get(&t.id), Some(Some(Some(_)))))
+    }
+
+    /// The playing song's version that doesn't play, and how much further on it is.
+    fn other(&self) -> Option<(Track, f64)> {
+        let t = self.current()?;
+        match &self.version {
+            Some(v) => Some((t.clone(), -v.offset)),
+            None => self.versions.get(&t.id)?.as_ref()?.as_ref().map(|v| (v.track.clone(), v.offset)),
+        }
     }
 
     /// The place in the queue's own song.
@@ -401,7 +426,7 @@ impl Player {
         sound::init(tx.clone(), runtime.handle().clone())?;
         sound::set(sound(&settings));
         let api = Arc::new(Api::new(settings.clone())?);
-        let engine = Engine { settings, awake: false, asked: None, noted: Instant::now(), heard: 0, api, tx: tx.clone(), state: state.clone(), ctx, load: 0, loads: 0, ready: None, search: 0, streams: HashMap::new(), waiting: None, retried: false, unseen: false };
+        let engine = Engine { settings, awake: false, asked: None, noted: Instant::now(), heard: 0, api, tx: tx.clone(), state: state.clone(), ctx, load: 0, loads: 0, ready: None, search: 0, streams: HashMap::new(), waiting: None, retried: false, unseen: false, turned: None };
         std::thread::Builder::new().name("player".into()).spawn(move || runtime.block_on(engine.run(rx)))?;
         Ok(Self { tx, state })
     }
@@ -441,6 +466,8 @@ struct Engine {
     retried: bool,
     /// The picture was looked up anew already.
     unseen: bool,
+    /// The load the song turns to, and as what.
+    turned: Option<(u64, (Option<Version>, bool))>,
 }
 
 impl Engine {
@@ -516,6 +543,8 @@ impl Engine {
         {
             s.film = film;
         }
+        // So is the playing song's other version: the switch in Now playing is to be instant.
+        let other = s.other().filter(|_| playing && position > SETTLED && !s.turning);
         // So are the songs that go on after the queue.
         let last = s.current().filter(|t| playing && next.is_none() && s.repeat == Repeat::Off && self.settings.on(settings::AUTOPLAY) && self.asked.as_ref() != Some(&t.id)).map(|t| t.id.clone());
         let heard = s.current().filter(|_| position > HEARD && self.heard != load && self.settings.on(settings::HISTORY)).cloned();
@@ -541,8 +570,56 @@ impl Engine {
         {
             self.resolve(id, video);
         }
+        if let Some((t, offset)) = other {
+            self.keep_other(t, offset);
+        }
         self.get_ready(ready);
         changed
+    }
+
+    /// Have the playing song's other version ready to turn to.
+    fn keep_other(&mut self, t: Track, offset: f64) {
+        let Some(source) = self.source(&t.id) else {
+            if !matches!(self.streams.get(&t.id), Some((Stream::Failed, when)) if when.elapsed() < AGAIN) {
+                self.resolve(t.id, t.video);
+            }
+            return;
+        };
+        sound::ahead(Some(&source));
+        let coming = source.film.filter(|_| !self.unseen).map(|film| Coming { film, offset, load: 0 });
+        self.state.lock().unwrap().coming = coming;
+    }
+
+    /// Turn the playing song to the side picked, as far as that's known yet.
+    fn turn(&mut self) {
+        let mut s = self.state.lock().unwrap();
+        let Some(t) = s.current().filter(|_| s.turning && self.turned.is_none()).cloned() else { return };
+        let Some((version, picture)) = s.plays_as(&t, &self.settings) else {
+            drop(s);
+            return self.look_up(&t);
+        };
+        let id = |v: &Option<Version>| v.as_ref().map(|v| v.track.id.clone());
+        // The same upload with its picture, or without.
+        if id(&version) == id(&s.version) {
+            (s.picture, s.turning) = (picture, false);
+            return;
+        }
+        let offset = |v: &Option<Version>| v.as_ref().map_or(0.0, |v| v.offset);
+        let offset = offset(&version) - offset(&s.version);
+        drop(s);
+        let other = version.as_ref().map_or(&t, |v| &v.track);
+        let Some(source) = self.source(&other.id) else { return self.resolve(other.id.clone(), other.video) };
+        self.loads += 1;
+        self.state.lock().unwrap().coming = source.film.clone().filter(|_| picture).map(|film| Coming { film, offset, load: self.loads });
+        sound::turn_to(self.loads, &source, offset, volume(&self.settings, &source));
+        self.turned = Some((self.loads, (version, picture)));
+    }
+
+    /// The side picked can't be had: what plays goes on.
+    fn turn_back(&mut self, why: String) {
+        self.turned = None;
+        let mut s = self.state.lock().unwrap();
+        (s.turning, s.coming, s.side, s.note) = (false, None, Some(s.picture), Some(why));
     }
 
     /// Have this song of the queue ready to go on with, in place of any other.
@@ -775,20 +852,25 @@ impl Engine {
             }
             Cmd::Side(video) => {
                 let mut s = self.state.lock().unwrap();
-                s.side = Some(video);
-                let Some(t) = s.current().cloned() else { return };
-                let at = s.place();
-                let same = s.plays_as(&t, &self.settings).filter(|(v, _)| v.as_ref().map(|v| &v.track.id) == s.version.as_ref().map(|v| &v.track.id));
-                // The same upload with its picture, or without.
-                if let Some((_, picture)) = same {
-                    s.picture = picture;
-                    drop(s);
-                    self.unready();
+                if s.turning && s.side == Some(video) || s.current().is_none() {
                     return;
                 }
-                let index = s.index;
+                (s.side, s.note) = (Some(video), None);
+                let (index, at) = (s.index, s.place());
+                // Nothing plays yet that could go on meanwhile.
+                s.turning = self.waiting.is_none() && self.load != 0;
+                let turning = s.turning;
                 drop(s);
-                self.go_from(index, at, false);
+                if turning {
+                    // If it has just turned, word of that is on its way, and it turns back then.
+                    if self.turned.is_some() && sound::stay() {
+                        self.turned = None;
+                    }
+                    self.unready();
+                    self.turn();
+                } else {
+                    self.go_from(index, at, false);
+                }
             }
             Cmd::Paired(id, version) => {
                 let mut s = self.state.lock().unwrap();
@@ -798,9 +880,17 @@ impl Engine {
                 if let Some((None, at)) = self.waiting.clone().filter(|_| here) {
                     self.begin(at);
                 }
+                self.turn();
             }
             Cmd::Unseen(url, e) => {
                 let mut s = self.state.lock().unwrap();
+                // One that isn't shown yet is looked up again when it's to be.
+                if s.coming.as_ref().is_some_and(|c| c.film.url == url) {
+                    log::warn!("the picture to come: {e}");
+                    self.unseen = true;
+                    s.coming = None;
+                    return;
+                }
                 let Some(id) = s.sounding().map(|t| t.id.clone()).filter(|_| s.film.as_ref().is_some_and(|f| f.url == url)) else { return };
                 log::warn!("the picture of {id}: {e}");
                 s.film = None;
@@ -904,6 +994,36 @@ impl Engine {
                     None => self.step(false),
                 }
             }
+            Cmd::Went(load) if self.turned.as_ref().is_some_and(|(turned, _)| *turned == load) => {
+                let Some((_, (version, picture))) = self.turned.take() else { return };
+                log::info!("turned to the {}{}", if picture { "video" } else { "song" }, output::place());
+                if self.heard == self.load {
+                    self.heard = load;
+                }
+                (self.load, self.retried, self.unseen) = (load, false, false);
+                let mut s = self.state.lock().unwrap();
+                s.film = s.coming.take().map(|c| c.film);
+                // The other side may have been picked since.
+                (s.version, s.picture, s.turning) = (version, picture, s.side.is_some_and(|side| side != picture));
+                s.length = s.sounding().and_then(|t| t.duration).unwrap_or(0).into();
+                output::length(s.length);
+                drop(s);
+                self.turn();
+            }
+            Cmd::Failed(load, e) if self.turned.as_ref().is_some_and(|(turned, _)| *turned == load) => {
+                log::warn!("the other version failed: {e}");
+                self.turned = None;
+                // The address may have run out: once, look it up again.
+                if std::mem::replace(&mut self.retried, true) {
+                    self.turn_back(e);
+                } else {
+                    let other = self.state.lock().unwrap().other();
+                    if let Some((t, _)) = other {
+                        self.streams.remove(&t.id);
+                    }
+                    self.turn();
+                }
+            }
             Cmd::Went(load) => {
                 let Some(Next { index, track, plays_as, .. }) = self.ready.take_if(|ready| ready.load == load) else { return };
                 let s = self.state.lock().unwrap();
@@ -938,7 +1058,15 @@ impl Engine {
             Cmd::Resolved(id, stream) => {
                 let error = stream.as_ref().err().cloned();
                 self.streams.insert(id.clone(), (stream.map_or(Stream::Failed, Stream::Ready), Instant::now()));
-                if let Some((_, at)) = self.waiting.clone().filter(|(w, _)| w.as_ref() == Some(&id)) {
+                let s = self.state.lock().unwrap();
+                let turns = s.turning && self.turned.is_none() && s.other().is_some_and(|(t, _)| t.id == id);
+                drop(s);
+                if turns {
+                    match error {
+                        None => self.turn(),
+                        Some(e) => self.turn_back(e),
+                    }
+                } else if let Some((_, at)) = self.waiting.clone().filter(|(w, _)| w.as_ref() == Some(&id)) {
                     match error {
                         None => self.start(id, false, at),
                         Some(e) => {
@@ -1158,6 +1286,9 @@ impl Engine {
         s.played.insert(track.id.clone());
         s.length = track.duration.unwrap_or(0).into();
         (s.version, s.picture, s.film) = (None, false, None);
+        (s.turning, s.coming) = (false, None);
+        self.turned = None;
+        sound::ahead(None);
         let unrated = s.signed_in && !s.ratings.contains_key(&track.id);
         drop(s);
         if unrated {
@@ -1443,5 +1574,68 @@ mod tests {
         s.index = 3;
         s.tune(vec![queue[3].clone(), queue[9].clone()]);
         assert!(s.index == 0 && s.queue == [queue[3].clone(), queue[9].clone()]);
+    }
+
+    /// A real song turned to its video and back, also at once and twice over: the sound never
+    /// stops, and it's at the same place after.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn turns_a_real_song_to_its_video() {
+        let player = Player::start(egui::Context::default(), Settings::load()).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let song = runtime.block_on(async { Api::new(Settings::load()).unwrap().search("a-ha take on me").await.unwrap().songs[0].clone() });
+        let wait = |what: &str, seconds: u64, until: &dyn Fn(&State) -> bool| {
+            let start = Instant::now();
+            while !until(&player.state()) {
+                let s = player.state();
+                assert!(start.elapsed() < Duration::from_secs(seconds), "{what}: {:?} {:?} turning {} at {}", s.error, s.note, s.turning, s.position);
+                drop(s);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            start.elapsed()
+        };
+        let turn = |video: bool| {
+            let before = sound::snapshot();
+            let start = Instant::now();
+            player.send(Cmd::Side(video));
+            let (mut last, mut still) = ((before.load, before.position), Duration::ZERO);
+            let mut moved = Instant::now();
+            // Until it has turned and played on a little.
+            while player.state().picture != video || player.state().turning || moved.elapsed() > Duration::from_millis(100) {
+                assert!(start.elapsed() < Duration::from_secs(20), "{:?}", player.state().note);
+                let now = sound::snapshot();
+                if (now.load, now.position) != last {
+                    still = still.max(moved.elapsed());
+                    (last, moved) = ((now.load, now.position), Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            println!("to the {}: {:?}, still for {still:?} at most", if video { "video" } else { "song" }, start.elapsed());
+            still
+        };
+        player.send(Cmd::Play(vec![song], 0));
+        println!("plays after {:?}", wait("plays", 30, &|s| s.playing && s.position > 0.0));
+        println!("has a video after {:?}", wait("the other version", 20, &State::both));
+        // Before it's got ready.
+        let early = turn(true);
+        turn(false);
+        wait("is got ready", 20, &|s| s.position > 8.0 && s.coming.is_some());
+        std::thread::sleep(Duration::from_secs(3));
+        let stills = [early, turn(true), turn(false), turn(true)];
+        assert!(stills.iter().all(|s| *s < Duration::from_millis(300)), "{stills:?}");
+        // Picked and picked again.
+        for video in [false, true, false, true, false] {
+            player.send(Cmd::Side(video));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        wait("settles", 20, &|s| !s.turning && !s.picture);
+        let at = player.state().position;
+        wait("plays on", 5, &|s| s.playing && s.position > at + 1.0);
+        // Not playing, it turns too.
+        player.send(Cmd::Toggle);
+        wait("pauses", 5, &|s| !s.playing);
+        std::thread::sleep(Duration::from_millis(500));
+        player.send(Cmd::Side(true));
+        wait("turns while paused", 20, &|s| s.picture && !s.turning && !s.playing);
     }
 }

@@ -925,7 +925,7 @@ impl App {
     /// The switch between a song and its music video, around `at`.
     fn sides(&self, ui: &Ui, s: &State, at: Pos2) {
         // The one picked shows as picked while it's looked up.
-        let video = s.side.filter(|_| s.loading).or(if s.picture { Some(true) } else { s.sounding().filter(|t| !t.video).map(|_| false) });
+        let video = s.side.filter(|_| s.loading || s.turning).or(if s.picture { Some(true) } else { s.sounding().filter(|t| !t.video).map(|_| false) });
         if let Some(i) = segments(ui, Rect::from_center_size(at, vec2(168.0, 38.0)), "side", &["Song", "Video"], video.map(usize::from)) {
             self.player.send(Cmd::Side(i == 1));
         }
@@ -1371,9 +1371,17 @@ impl App {
         self.now = now;
         let up = ctx.animate_bool_with_time_and_easing(Id::unique("open"), self.open && track.is_some(), self.settings.motion(0.28), egui::emath::easing::cubic_out);
         // The picture runs only while it's looked at.
-        let looked_at = self.open && s.picture && self.view == View::Cover;
-        let film = s.film.clone().filter(|_| s.picture);
-        let sound = looked_at.then(crate::sound::peek);
+        let seen = self.open && self.view == View::Cover;
+        // Behind a song's cover its video waits, to be there when it's picked.
+        let coming = s.coming.clone().filter(|_| seen && !s.picture);
+        let looked_at = seen && (s.picture || coming.as_ref().is_some_and(|c| c.load != 0));
+        let film = s.film.clone().filter(|_| s.picture).or(coming.as_ref().map(|c| c.film.clone()));
+        let sound = looked_at.then(crate::sound::peek).map(|mut now| {
+            if let Some(c) = coming.filter(|c| c.load != now.load) {
+                now.position = (now.position + c.offset).max(0.0);
+            }
+            now
+        });
         if let Some((film, e)) = film.as_ref().zip(self.film.roll(film.as_ref(), sound)) {
             player.send(Cmd::Unseen(film.url.clone(), e));
         }

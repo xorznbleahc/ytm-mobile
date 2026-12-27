@@ -229,6 +229,27 @@ impl Voice {
         self.known.song.get().map_or(0.0, |s| s.length)
     }
 
+    /// Go to second `to` of what's ready, letting go of what's before it: whether that's there.
+    fn catch_up(&mut self, to: f64, rate: u32, speed: f32) -> bool {
+        let per_frame = f64::from(speed) / f64::from(rate);
+        let mut queue = self.line.queue.lock().unwrap();
+        while let Some((at, block)) = queue.blocks.pop_front() {
+            let frame = ((to - at) / per_frame).max(0.0) as usize;
+            if 2 * frame < block.len() {
+                let played = std::mem::replace(&mut self.block, block);
+                queue.spare.push(played);
+                (self.at, self.frame) = (at, frame);
+                drop(queue);
+                self.line.room.notify_all();
+                return true;
+            }
+            queue.spare.push(block);
+        }
+        drop(queue);
+        self.line.room.notify_all();
+        false
+    }
+
     fn fading_out(&self) -> bool {
         self.fade.is_some_and(|f| f.out_from.is_some())
     }
@@ -339,6 +360,9 @@ struct Mixer {
     now: Option<Voice>,
     /// Goes on when that one ends.
     next: Option<Voice>,
+    /// The playing song's other version, to turn to once it's ready, and how much further on
+    /// the same moment is in it (s).
+    aside: Option<(Voice, f64)>,
     /// Fading out, or about to once the one after them is heard.
     leaving: Vec<Voice>,
     /// How the song that's about to play comes in over them (s).
@@ -379,6 +403,7 @@ impl Mixer {
             load: 0,
             now: None,
             next: None,
+            aside: None,
             leaving: Vec::with_capacity(16),
             entry: None,
             playing: false,
@@ -413,6 +438,7 @@ impl Mixer {
         self.entry = self.sound.crossfade.filter(|_| fade && self.playing);
         (self.load, self.told) = (load, false);
         let quick = self.frames(QUICK_FADE);
+        self.done.extend(self.aside.take().map(|(v, _)| v));
         self.leaving.extend(self.now.take());
         if self.entry.is_none() {
             for v in &mut self.leaving {
@@ -432,6 +458,7 @@ impl Mixer {
     /// The song that was up next plays now, over the end of this one or after it.
     fn advance(&mut self, over: Option<(f64, Style, bool)>) {
         let Some(mut next) = self.next.take() else { return };
+        self.done.extend(self.aside.take().map(|(v, _)| v));
         if let Some(mut now) = self.now.take() {
             if let Some((seconds, style, hold)) = over {
                 let len = self.frames(seconds.max(QUICK_FADE));
@@ -444,6 +471,29 @@ impl Mixer {
         }
         (self.load, self.told, self.entry) = (next.load, false, None);
         self.now = Some(next);
+        let _ = self.tx.send(Cmd::Went(self.load));
+    }
+
+    /// Once per buffer: the other version takes over where this one is, once it's got there.
+    fn turn_over(&mut self) {
+        let (Some((voice, offset)), Some(now)) = (&mut self.aside, &mut self.now) else { return };
+        if voice.catch_up(now.position(self.rate, self.sound.speed) + *offset, self.rate, self.sound.speed) {
+            let len = (QUICK_FADE * f64::from(self.rate)).max(1.0) as u32;
+            now.fade_out(len, 0, Style::Linear);
+            voice.fade = Some(Fade { out_from: None, at: 0, len, hold: 0, style: Style::Linear });
+            self.leaving.extend(self.now.take());
+            self.take_aside();
+        } else if voice.line.dead() {
+            let why = voice.line.queue.lock().unwrap().failed.take().unwrap_or_else(|| "The other version is over by here".into());
+            let _ = self.tx.send(Cmd::Failed(voice.load, why));
+            self.done.extend(self.aside.take().map(|(v, _)| v));
+        }
+    }
+
+    fn take_aside(&mut self) {
+        let Some((voice, _)) = self.aside.take() else { return };
+        (self.load, self.told, self.entry) = (voice.load, false, None);
+        self.done.extend(self.now.replace(voice));
         let _ = self.tx.send(Cmd::Went(self.load));
     }
 
@@ -492,6 +542,7 @@ impl Mixer {
 
     /// The next stretch of sound, two channels interleaved.
     fn render(&mut self, out: &mut [f32]) {
+        self.turn_over();
         self.leaving.iter_mut().for_each(|v| v.dry = false);
         self.turn();
         let step = 1.0 / (self.rate as f32 * if self.sound.pause_fade { PAUSE_FADE } else { INSTANT_FADE });
@@ -552,6 +603,8 @@ impl Mixer {
 
 struct Engine {
     mixer: Mixer,
+    /// The playing song's other version, opened ahead, by its address.
+    other: Option<(String, Known)>,
     http: reqwest::Client,
     runtime: tokio::runtime::Handle,
 }
@@ -569,7 +622,7 @@ fn with<R>(f: impl FnOnce(&mut Engine) -> R) -> Option<R> {
 
 pub fn init(tx: UnboundedSender<Cmd>, runtime: tokio::runtime::Handle) -> anyhow::Result<()> {
     let http = reqwest::Client::builder().user_agent(crate::yt::UA).connect_timeout(Duration::from_secs(10)).build()?;
-    *ENGINE.lock().unwrap() = Some(Engine { mixer: Mixer::new(tx, RATE), http, runtime });
+    *ENGINE.lock().unwrap() = Some(Engine { mixer: Mixer::new(tx, RATE), other: None, http, runtime });
     Ok(())
 }
 
@@ -659,6 +712,23 @@ fn keep_on() {
 }
 
 impl Engine {
+    /// See the function of this name.
+    fn turn_to(&mut self, load: u64, source: Source, offset: f64, volume: f32) {
+        let Some(now) = &self.mixer.now else { return };
+        let from = (now.position(self.mixer.rate, self.mixer.sound.speed) + offset).max(0.0);
+        // Turned back from, the one that plays is there at once.
+        let was = (now.source.url.clone(), now.known.clone());
+        let known = self.other.replace(was).filter(|(url, _)| *url == source.url).map(|(_, known)| known).unwrap_or_default();
+        let voice = Voice::new(load, source, known, from, volume);
+        self.start(&voice, from, false);
+        let m = &mut self.mixer;
+        m.done.extend(m.aside.replace((voice, offset)).map(|(v, _)| v));
+        // Paused, nothing is heard of it: there's no moment to wait for.
+        if !m.playing && m.level == 0.0 {
+            m.take_aside();
+        }
+    }
+
     /// Have a song worked out on a thread of its own, as `voice` plays it. With `lead`, the
     /// silence it starts with is left out.
     fn start(&self, voice: &Voice, from: f64, lead: bool) {
@@ -758,6 +828,37 @@ pub fn queue(next: Option<(u64, &Source, f32)>) {
     });
 }
 
+/// Open the playing song's other version ahead, or let go of it.
+pub fn ahead(source: Option<&Source>) {
+    with(|e| {
+        let Some(source) = source else { return e.other = None };
+        if e.other.as_ref().is_some_and(|(url, _)| *url == source.url) {
+            return;
+        }
+        let known = Known::default();
+        e.other = Some((source.url.clone(), known.clone()));
+        let (http, source) = (e.http.clone(), source.clone());
+        e.runtime.spawn(async move {
+            // Failing, it's tried again when it's to play.
+            match Song::open(&http, &source).await {
+                Ok(song) => _ = known.song.set(song),
+                Err(e) => log::info!("opening ahead: {e:#}"),
+            }
+        });
+    });
+}
+
+/// Go on with another version of the playing song, `offset` seconds further on in it. The
+/// one that plays does so until this one is ready.
+pub fn turn_to(load: u64, source: &Source, offset: f64, volume: f32) {
+    with(|e| e.turn_to(load, source.clone(), offset, volume));
+}
+
+/// Don't turn to it after all: whether it hadn't yet.
+pub fn stay() -> bool {
+    with(|e| e.mixer.aside.take().map(|(v, _)| e.mixer.done.push(v)).is_some()) == Some(true)
+}
+
 pub fn resume() {
     wake();
     with(|e| e.mixer.playing = true);
@@ -787,6 +888,11 @@ pub fn seek(to: f64) {
         m.leaving.push(old);
         m.clear_if_silent();
         (m.now, m.told) = (Some(voice), false);
+        // The one to turn to goes there, too.
+        if let Some((v, offset)) = m.aside.take() {
+            e.other = Some((v.source.url.clone(), v.known.clone()));
+            e.turn_to(v.load, v.source.clone(), offset, v.volume);
+        }
     });
 }
 
@@ -927,6 +1033,30 @@ mod tests {
         m.now = Some(voice(2, 0.5, 9.0));
         m.leave(3, false);
         assert_eq!(hear(&mut m, 0.1)[60], 0.0);
+    }
+
+    /// A song turns to its video: heard without a break, at the same moment of it.
+    #[test]
+    fn a_song_turns_to_its_other_version() {
+        let (mut m, mut rx) = mixer();
+        (m.load, m.now) = (1, Some(voice(1, 0.5, 9.0)));
+        hear(&mut m, 2.0);
+        let video = voice(2, 0.5, 9.0);
+        let line = video.line.clone();
+        let Queue { blocks: ready, .. } = std::mem::take(&mut *line.queue.lock().unwrap());
+        m.aside = Some((video, 3.0));
+        assert!(hear(&mut m, 0.5).iter().all(|s| *s == 0.5), "plays on until it's ready");
+        assert!(said(&mut rx).is_empty() && m.snapshot().load == 1);
+        line.queue.lock().unwrap().blocks = ready;
+        assert!(hear(&mut m, 0.5).iter().all(|s| (s - 0.5).abs() < 0.03), "a break");
+        assert_eq!(said(&mut rx), [("went", 2)]);
+        assert!((m.snapshot().position - 6.0).abs() < 0.02 && m.leaving.is_empty(), "{:?}", m.snapshot());
+        // One that can't be played leaves the song be.
+        let broken = voice(3, 0.0, 0.0);
+        broken.line.queue.lock().unwrap().failed = Some("no".into());
+        m.aside = Some((broken, 0.0));
+        assert!(hear(&mut m, 0.5).iter().all(|s| *s == 0.5));
+        assert!(said(&mut rx) == [("failed", 3)] && m.snapshot().load == 2 && m.aside.is_none());
     }
 
     #[test]
