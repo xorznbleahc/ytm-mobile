@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::output::{self, Snapshot};
 use crate::art::{self, Art};
 use crate::login;
+use crate::lyrics::Lyrics;
 use crate::pages::{self, Browse, Found, Page, Rating};
 use crate::yt::{Api, Source, Track, sized};
 
@@ -40,6 +41,9 @@ pub enum Cmd {
     Rate(Rating),
     /// A song's rating as YouTube has it, and why when a new one didn't take.
     Rated(String, Rating, Option<String>),
+    /// Look up a song's lyrics; it's so many seconds long.
+    Lyrics(Track, f64),
+    Sung(String, Result<Option<Lyrics>, String>),
     /// Load a page, again when it's there already.
     Open(Browse),
     /// Load what comes after a page.
@@ -105,6 +109,8 @@ pub struct State {
     pub signed_in: bool,
     /// How the account rated the songs played, by ID.
     pub ratings: HashMap<String, Rating>,
+    /// Lyrics by song: `None` while on their way, `Ok(None)` when it has none.
+    pub lyrics: HashMap<String, Option<Result<Option<Arc<Lyrics>>, String>>>,
     /// The sign-in page is open, or its session is being checked.
     pub signing_in: bool,
     /// Covers by address; `None` while on their way or when they failed.
@@ -374,7 +380,7 @@ impl Engine {
                 let mut s = self.state.lock().unwrap();
                 let Some(id) = s.current().map(|t| t.id.clone()) else { return };
                 if !s.signed_in {
-                    s.note = Some("Sign in at the top of Home to rate songs.".into());
+                    s.note = Some("Sign in from Library to rate songs.".into());
                     return;
                 }
                 let was = s.rating();
@@ -396,6 +402,15 @@ impl Engine {
                 }
                 s.note = why.or(s.note.take());
             }
+            Cmd::Lyrics(track, length) => {
+                self.state.lock().unwrap().lyrics.insert(track.id.clone(), None);
+                let (api, tx) = (self.api.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    let lyrics = api.lyrics(&track, length).await.map_err(|e| message(&e));
+                    let _ = tx.send(Cmd::Sung(track.id, lyrics));
+                });
+            }
+            Cmd::Sung(id, lyrics) => _ = self.state.lock().unwrap().lyrics.insert(id, Some(lyrics.map(|l| l.map(Arc::new)))),
             Cmd::Toggle => {
                 let s = self.state.lock().unwrap();
                 let (index, idle) = (s.index, s.error.is_some() && !s.loading);

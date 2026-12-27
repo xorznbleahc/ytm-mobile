@@ -11,6 +11,7 @@ use anyhow::Context;
 use serde_json::{Value, json};
 
 use crate::account::{self, Session};
+use crate::lyrics::{self, Lyrics};
 use crate::pages::{self, Browse, Found, Items, LIBRARY, Page, Rating, Shelf};
 use crate::{jsc, login, tv};
 
@@ -59,7 +60,7 @@ struct SignInNeeded(String);
 
 impl std::fmt::Display for SignInNeeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "YouTube wants you to sign in to play this: tap Sign in at the top of Home. ({})", self.0)
+        write!(f, "YouTube wants you to sign in to play this: open Library and tap Sign in. ({})", self.0)
     }
 }
 
@@ -201,7 +202,7 @@ impl Api {
 
     /// Ask as the signed-in account, or not at all.
     async fn own(&self, what: &str, body: Value) -> anyhow::Result<Value> {
-        let session = self.session().await?.context("Sign in at the top of Home first.")?;
+        let session = self.session().await?.context("Sign in from Library first.")?;
         self.ask_once(what, &body, false, Some(&session)).await
     }
 
@@ -211,6 +212,56 @@ impl Api {
         let songs = pages::radio(&self.ask("next", body, true).await?);
         anyhow::ensure!(songs.len() > 1, "YouTube Music has no radio for this song");
         Ok(songs)
+    }
+
+    /// A song's lyrics, with times when there are any; `length` in seconds tells it from
+    /// other versions.
+    pub async fn lyrics(&self, track: &Track, length: f64) -> anyhow::Result<Option<Lyrics>> {
+        let (own, lrclib) = tokio::join!(self.own_lyrics(&track.id, length), self.lrclib(track, length));
+        let failed = own.is_err() || lrclib.is_err();
+        let found = [own, lrclib].into_iter().flat_map(|l| l.inspect_err(|e| log::warn!("lyrics: {e:#}")).unwrap_or_default()).collect();
+        let best = lyrics::best(found);
+        anyhow::ensure!(best.is_some() || !failed, "The lyrics didn't load. Check your internet and try again.");
+        Ok(best)
+    }
+
+    async fn own_lyrics(&self, id: &str, length: f64) -> anyhow::Result<Vec<Lyrics>> {
+        let watch = self.ask("next", json!({"videoId": id}), false).await?;
+        let tabs = arr(&watch["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"]);
+        // The Lyrics tab, by its page.
+        let Some(page) = tabs.iter().filter_map(|t| t["tabRenderer"]["endpoint"]["browseEndpoint"]["browseId"].as_str()).find(|id| id.starts_with("MPLY")) else { return Ok(vec![]) };
+        let (plain, timed) = tokio::join!(self.ask("browse", json!({"browseId": page}), false), self.timed_lyrics(page));
+        let timed = timed.inspect_err(|e| log::warn!("timed lyrics: {e:#}")).unwrap_or_default();
+        Ok(lyrics::from_youtube(&plain?, &timed, length))
+    }
+
+    /// A Lyrics tab as YouTube Music's Android app gets it, the one that has the times.
+    async fn timed_lyrics(&self, page: &str) -> anyhow::Result<Value> {
+        const VERSION: &str = "9.50.51";
+        // Only the lines: the whole answer is over 600 KB.
+        const LINES: &str = "contents/elementRenderer/newElement/type/componentType/model/timedLyricsModel/lyricsData/timedLyricsData(lyricLine,cueRange)";
+        let request = self
+            .http
+            .post(format!("{ORIGIN}/youtubei/v1/browse"))
+            .query(&[("prettyPrint", "false"), ("fields", LINES)])
+            .header("User-Agent", format!("com.google.android.apps.youtube.music/{VERSION} (Linux; U; Android 14) gzip"))
+            .header("X-YouTube-Client-Name", "21")
+            .header("X-YouTube-Client-Version", VERSION)
+            .json(&json!({"context": {"client": {"clientName": "ANDROID_MUSIC", "clientVersion": VERSION, "hl": "en", "gl": "US"}}, "browseId": page}));
+        let answer = request.send().await?;
+        // What it says when there are none with times.
+        if answer.status() == reqwest::StatusCode::BAD_REQUEST {
+            return Ok(Value::Null);
+        }
+        Ok(answer.error_for_status()?.json().await?)
+    }
+
+    async fn lrclib(&self, track: &Track, length: f64) -> anyhow::Result<Vec<Lyrics>> {
+        let (title, artist) = lyrics::bare(&track.title, &track.artists);
+        let request = self.http.get("https://lrclib.net/api/search").query(&[("track_name", title), ("artist_name", artist)]);
+        // It asks apps to say who they are.
+        let answer = request.header("User-Agent", concat!("YTM Mobile/", env!("CARGO_PKG_VERSION"))).send().await?.error_for_status()?;
+        Ok(lyrics::from_lrclib(&answer.json().await?, length))
     }
 
     pub async fn rating(&self, id: &str) -> anyhow::Result<Rating> {
@@ -425,6 +476,19 @@ mod tests {
         assert!(radio.len() > 10 && radio[0].id == "J7p4bzqLvCw" && radio.iter().all(|t| t.cover.is_some() && !t.artists.is_empty()), "{radio:?}");
         // Nothing of an account's without one.
         assert!(api.page(&Browse::new(LIBRARY[0].1)).await.is_err() && api.rating("J7p4bzqLvCw").await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn finds_real_lyrics() {
+        let api = Api::new().unwrap();
+        let song = api.search("daft punk one more time").await.unwrap().songs[0].clone();
+        let length = f64::from(song.duration.unwrap());
+        let (own, lrclib) = (api.own_lyrics(&song.id, length).await.unwrap(), api.lrclib(&song, length).await.unwrap());
+        for found in [&own, &lrclib] {
+            assert!(found.iter().any(|l| l.synced && l.lines.len() > 20), "{own:?} {lrclib:?}");
+        }
+        assert_eq!(api.lyrics(&song, length).await.unwrap().as_ref(), own.first());
     }
 
     /// Every kind of page, reached the way a finger would.

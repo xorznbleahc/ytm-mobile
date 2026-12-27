@@ -12,6 +12,7 @@ use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, TextureHandle, 
 use crate::art;
 use crate::pages::{Browse, Card, Chip, EXPLORE, HOME, Items, Kind, LIBRARY, Link, Page, Rating, Shelf, Target};
 use crate::player::{Cmd, Player, Repeat, State, THUMB_PX};
+use crate::settings::{self, Settings, ACCENT, BACKDROP, BRIGHTNESS, FONT, SIZE, THEMES, TIMING};
 use crate::shader::{Background, Params};
 use crate::yt::{Track, sized};
 pub use parts::RED;
@@ -26,6 +27,8 @@ const CARD_H: f32 = CARD + CAPTION;
 const GAP: f32 = 14.0;
 /// Under Now Playing's cover: the song's name and the controls, then the row at the bottom.
 const CONTROLS: f32 = 372.0;
+/// The same under the queue and the lyrics, which take the rest.
+const CONTROLS_LOW: f32 = 318.0;
 const CARD_PX: u32 = 360;
 const BANNER_PX: u32 = 1080;
 const HEADING: f32 = 58.0;
@@ -38,6 +41,20 @@ const SONGS: usize = 5;
 /// How long the background takes to turn into the next song's.
 const FADE: f64 = 1.2;
 const TEXTURES_KEPT: usize = 150;
+/// Settings opens over a tab as its pages do.
+const SETTINGS: &str = "settings";
+/// How long lyrics stay where a finger left them before they follow the song again.
+const LET_GO: f64 = 4.0;
+/// Lines light up this much before they're sung, as Aeri's do.
+const LEAD: f64 = 0.115;
+
+/// What Now Playing shows over its controls.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Cover,
+    Queue,
+    Lyrics,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -64,14 +81,26 @@ pub struct App {
     shown: String,
     since: f64,
     brightness: [f32; 2],
+    settings: Settings,
+    /// The cover's accent, and the one in use.
+    cover_accent: Color32,
     accent: Color32,
     /// The playing song's ID.
     now: Option<String>,
     /// The background's own clock, running while a song plays.
     drift: f64,
-    /// Now Playing is up, with the queue in place of the cover.
+    /// Now Playing is up.
     open: bool,
-    queue: bool,
+    view: View,
+    /// The song's position as the player last gave it, and when.
+    heard: (f64, f64),
+    /// Where the queue or the lyrics were drawn last, and whether that's where they stay:
+    /// bringing a line to the middle goes wrong while they slide.
+    list: Rect,
+    settled: bool,
+    /// The lyrics' line that was brought to the middle, and when a finger last held them.
+    followed: Option<usize>,
+    held: f64,
     /// The finger on the screen moves sideways, or up and down; unknown until it moved.
     sideways: Option<bool>,
     /// "Sign out" was tapped once: the second tap does it.
@@ -82,7 +111,8 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &egui::Context, gpu: Option<&eframe::egui_wgpu::RenderState>) -> anyhow::Result<Self> {
-        fonts(ctx);
+        let settings = Settings::load();
+        fonts(ctx, settings.get(FONT));
         ctx.set_theme(egui::Theme::Dark);
         let player = Player::start(ctx.clone())?;
         // For the automatic check on a simulator (`.github/workflows/ios.yml`).
@@ -105,11 +135,18 @@ impl App {
             shown: String::new(),
             since: f64::MIN,
             brightness: [0.0; 2],
+            settings,
+            cover_accent: RED,
             accent: RED,
             now: None,
             drift: 0.0,
             open: false,
-            queue: false,
+            view: View::Cover,
+            heard: (0.0, 0.0),
+            list: Rect::NOTHING,
+            settled: false,
+            followed: None,
+            held: f64::MIN,
             sideways: None,
             sure: false,
             seeking: None,
@@ -170,9 +207,13 @@ impl App {
                 b.set_art(art.clone(), self.fade(now));
             }
             self.brightness = [self.brightness[1], art.brightness];
-            (self.shown, self.since, self.accent) = (url.clone(), now, art.accent);
+            (self.shown, self.since, self.cover_accent) = (url.clone(), now, art.accent);
         }
-        if s.playing {
+        self.accent = self.settings.accent().unwrap_or(self.cover_accent);
+        if self.heard.0 != s.position {
+            self.heard = (s.position, now);
+        }
+        if s.playing && self.settings.get(BACKDROP) == 0 {
             self.drift += f64::from(dt);
         }
         if s.playing || self.fade(now) < 1.0 {
@@ -189,8 +230,11 @@ impl App {
     fn backdrop(&self, ui: &Ui, screen: Rect, clip: Rect, now_playing: bool) {
         let painter = ui.painter().with_clip_rect(clip);
         painter.rect_filled(screen, 0, BACKGROUND);
+        if self.settings.get(BACKDROP) == 2 {
+            return gradient(&painter, screen, self.accent.gamma_multiply(if now_playing { 0.28 } else { 0.14 }), Color32::TRANSPARENT);
+        }
         let Some(b) = &self.background else { return };
-        let level = if now_playing { 0.6 } else { 0.5 };
+        let level = if now_playing { 0.6 } else { 0.5 } * [0.6, 1.0, 1.4][self.settings.get(BRIGHTNESS)];
         let [dim_prev, dim] = self.brightness.map(|b| level * art::readable_dim(b * level * 0.665));
         let (intensity, saturation, scale) = if now_playing { (1.0, 1.5, 1.2) } else { (0.9, 1.35, 1.12) };
         let blend = self.fade(ui.input(|i| i.time));
@@ -536,7 +580,7 @@ impl App {
         ui.painter().circle_stroke(logo, 8.5, egui::Stroke::new(1.5, Color32::WHITE));
         play_glyph(ui, logo, 4.2, Color32::WHITE, false);
         ui.painter().text(logo + vec2(23.0, 0.0), Align2::LEFT_CENTER, "Music", bold(22.0), TEXT);
-        self.account(ui, s, pos2(area.right() - MARGIN, logo.y));
+        self.gear(ui, area);
         let mut list = area.with_min_y(area.top() + TOP);
         // A sign-in that failed.
         if let Some(e) = s.error.clone().filter(|_| s.current().is_none()) {
@@ -550,6 +594,7 @@ impl App {
     /// The account's playlists, songs, albums and artists.
     fn library(&mut self, ui: &mut Ui, s: &mut State, area: Rect) {
         ui.painter().text(area.left_top() + vec2(MARGIN, TOP / 2.0), Align2::LEFT_CENTER, "Library", bold(22.0), TEXT);
+        self.gear(ui, area);
         let list = area.with_min_y(area.top() + TOP);
         if !s.signed_in {
             let at = list.center_top() + vec2(0.0, 90.0);
@@ -564,13 +609,97 @@ impl App {
             }
             return;
         }
-        self.account(ui, s, pos2(area.right() - MARGIN, area.top() + TOP / 2.0));
         let chips: Vec<Chip> = LIBRARY.iter().enumerate().map(|(i, (title, id))| Chip { title: (*title).into(), selected: i == self.library, page: Browse::new(*id) }).collect();
         let mut row = ui.new_child(UiBuilder::new().max_rect(list).id_salt("library"));
         if let Some(page) = self.chips(&mut row, &chips) {
             self.library = LIBRARY.iter().position(|(_, id)| *id == page.id).unwrap_or(0);
         }
         self.page(ui, s, &Browse::new(LIBRARY[self.library].1), list.with_min_y(list.top() + 50.0));
+    }
+
+    /// Opens Settings, from a page's top right.
+    fn gear(&mut self, ui: &Ui, area: Rect) {
+        if button(ui, pos2(area.right() - MARGIN - 12.0, area.top() + TOP / 2.0), GEAR, 22.0, TEXT, "Settings") {
+            self.opened[self.tab as usize].push(Browse::new(SETTINGS));
+        }
+    }
+
+    fn settings(&mut self, ui: &mut Ui, s: &mut State, area: Rect) {
+        // Beside the back button.
+        line(ui, area.left_top() + vec2(54.0, 24.0), 200.0, "Settings", bold(22.0), TEXT);
+        self.scroll(ui, area.with_min_y(area.top() + TOP - 8.0), SETTINGS, |app, ui| {
+            Self::heading(ui, None, "Account");
+            let (_, row) = ui.allocate_space(vec2(ui.available_width(), 48.0));
+            let state = if s.signed_in { "Signed in" } else { "Not signed in" };
+            ui.painter().text(row.left_center() + vec2(MARGIN, 0.0), Align2::LEFT_CENTER, state, regular(15.0), DIM);
+            app.account(ui, s, pos2(row.right() - MARGIN, row.center().y));
+            // A sign-in that failed.
+            if let Some(e) = s.error.as_ref().filter(|_| s.current().is_none()) {
+                let text = wrapped(ui, row.width() - 2.0 * MARGIN, 4, e, regular(13.0), ERROR);
+                let (_, under) = ui.allocate_space(vec2(row.width(), text.size().y + 8.0));
+                ui.painter().galley(under.min + vec2(MARGIN, 0.0), text, ERROR);
+            }
+
+            Self::heading(ui, None, "Theme");
+            let on = THEMES.iter().position(|(_, accent, backdrop)| app.settings.get(ACCENT) == *accent && app.settings.get(BACKDROP) == *backdrop);
+            let looks = Self::option(ui, "Look");
+            if let Some(i) = segments(ui, looks, "Look", &THEMES.map(|(name, ..)| name), on) {
+                app.settings.set(ACCENT, THEMES[i].1);
+                app.settings.set(BACKDROP, THEMES[i].2);
+            }
+            app.accents(ui);
+            app.choice(ui, BACKDROP);
+            // A plain one has no picture to dim.
+            if app.settings.get(BACKDROP) != 2 {
+                app.choice(ui, BRIGHTNESS);
+            }
+            if app.choice(ui, FONT) {
+                fonts(ui.ctx(), app.settings.get(FONT));
+            }
+
+            Self::heading(ui, None, "Lyrics");
+            app.choice(ui, SIZE);
+            app.choice(ui, TIMING);
+        });
+    }
+
+    /// A setting's title, and the room under it for its options.
+    fn option(ui: &mut Ui, title: &str) -> Rect {
+        let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 84.0));
+        line(ui, rect.left_top() + vec2(MARGIN, 12.0), rect.width() - 2.0 * MARGIN, title, semibold(14.0), DIM);
+        Rect::from_min_size(rect.min + vec2(MARGIN, 26.0), vec2(rect.width() - 2.0 * MARGIN, TOUCH))
+    }
+
+    /// Whether another option was chosen.
+    fn choice(&mut self, ui: &mut Ui, setting: usize) -> bool {
+        let settings::Setting { title, options, .. } = settings::ALL[setting];
+        let rect = Self::option(ui, title);
+        let tapped = segments(ui, rect, title, options, Some(self.settings.get(setting)));
+        if let Some(i) = tapped {
+            self.settings.set(setting, i);
+        }
+        tapped.is_some()
+    }
+
+    fn accents(&mut self, ui: &mut Ui) {
+        let settings::Setting { title, options, .. } = settings::ALL[ACCENT];
+        let rect = Self::option(ui, title);
+        let step = rect.width() / options.len() as f32;
+        for (i, option) in options.iter().enumerate() {
+            let at = pos2(rect.left() + step * (i as f32 + 0.5), rect.center().y);
+            let color = i.checked_sub(1).map_or(self.cover_accent, |i| settings::ACCENTS[i]);
+            let (clicked, fill) = tap(ui, Rect::from_center_size(at, vec2(step, TOUCH)), title, option, color);
+            ui.painter().circle_filled(at, 14.0, fill);
+            if i == 0 {
+                ui.painter().text(at, Align2::CENTER_CENTER, DISC, icon(16.0), BACKGROUND);
+            }
+            if self.settings.get(ACCENT) == i {
+                ui.painter().circle_stroke(at, 18.5, egui::Stroke::new(2.0, TEXT));
+            }
+            if clicked {
+                self.settings.set(ACCENT, i);
+            }
+        }
     }
 
     /// "Sign in" or "Sign out", its right middle at `at`.
@@ -771,20 +900,30 @@ impl App {
         if button(ui, area.left_top() + vec2(MARGIN + 12.0, 28.0), DOWN, 26.0, TEXT, "Close") {
             self.open = false;
         }
-        ui.painter().text(area.center_top() + vec2(0.0, 28.0), Align2::CENTER_CENTER, if self.queue { "Up next" } else { "Now playing" }, semibold(14.0), DIM);
+        ui.painter().text(area.center_top() + vec2(0.0, 28.0), Align2::CENTER_CENTER, match self.view {
+            View::Cover => "Now playing",
+            View::Queue => "Up next",
+            View::Lyrics => "Lyrics",
+        }, semibold(14.0), DIM);
         let left = area.left() + 24.0;
         let width = area.width() - 48.0;
         // The controls keep their room; the cover takes what's left.
         let side = width.min(area.height() - TOP - CONTROLS).max(80.0);
         let cover = Rect::from_center_size(pos2(area.center().x, area.top() + TOP + side / 2.0 + 8.0), Vec2::splat(side));
-        if self.queue {
-            self.queue(ui, s, Rect::from_x_y_ranges(area.x_range(), area.top() + TOP..=cover.bottom() + 12.0));
-        } else {
-            shadow(ui, cover);
-            self.cover(ui, s, track.cover.as_deref(), crate::player::COVER_PX, true, cover, 10);
+        let top = if self.view == View::Cover { cover.bottom() } else { area.bottom() - CONTROLS_LOW } - area.top();
+        let top = area.top() + ui.ctx().animate_value_with_time(Id::unique("controls"), top, 0.2);
+        let list = Rect::from_x_y_ranges(area.x_range(), area.top() + TOP..=top + 12.0);
+        self.settled = std::mem::replace(&mut self.list, list) == list;
+        match self.view {
+            View::Queue => self.queue(ui, s, list),
+            View::Lyrics => self.lyrics(ui, s, track, list),
+            View::Cover => {
+                shadow(ui, cover);
+                self.cover(ui, s, track.cover.as_deref(), crate::player::COVER_PX, true, cover, 10);
+            }
         }
 
-        let mut y = cover.bottom() + 40.0;
+        let mut y = top + 40.0;
         line(ui, pos2(left, y), width, &track.title, bold(26.0), TEXT);
         y += 30.0;
         let artist = Rect::from_center_size(pos2(area.center().x, y), vec2(width, 34.0));
@@ -814,32 +953,43 @@ impl App {
             self.player.send(Cmd::Repeat);
         }
         if let Some((e, color)) = s.note.as_ref().map(|n| (n, DIM)).or(s.error.as_ref().map(|e| (e, ERROR))) {
-            let text = wrapped(ui, width, 4, e, regular(14.0), color);
+            let text = wrapped(ui, width, if self.view == View::Cover { 4 } else { 1 }, e, regular(14.0), color);
             ui.painter().galley(pos2(left, y + 44.0), text, color);
         }
-        self.actions(ui, s, Rect::from_center_size(pos2(center, area.bottom() - 34.0), vec2(width, 40.0)));
+        self.actions(ui, s, Rect::from_center_size(pos2(center, area.bottom() - 34.0), vec2(width, 50.0)));
     }
 
-    /// The row at the bottom, where a thumb reaches: rate, radio, up next.
+    /// The row at the bottom, where a thumb reaches: rate, radio, lyrics, up next.
     fn actions(&mut self, ui: &Ui, s: &State, row: Rect) {
         let rate = row.with_max_x(row.left() + 108.0);
-        ui.painter().rect_filled(rate, 20, glass(0.12));
-        ui.painter().vline(rate.center().x, rate.shrink(11.0).y_range(), egui::Stroke::new(1.0, glass(0.25)));
+        ui.painter().rect_filled(rate, 16, glass(0.12));
+        ui.painter().vline(rate.center().x, rate.shrink(14.0).y_range(), egui::Stroke::new(1.0, glass(0.25)));
         for (x, glyph, rating, label) in [(27.0, THUMB_UP, Rating::Like, "Like"), (81.0, THUMB_DOWN, Rating::Dislike, "Dislike")] {
             let color = if s.rating() == rating { self.accent } else { TEXT };
             if button(ui, pos2(rate.left() + x, row.center().y), glyph, 19.0, color, label) {
                 self.player.send(Cmd::Rate(rating));
             }
         }
-        let width = (row.right() - rate.right()) / 2.0 - 8.0;
-        let at = pos2(rate.right() + 8.0, row.center().y);
-        if pill(ui, at, width, Some(RADIO), "Radio", glass(0.12), TEXT).0 {
-            self.player.send(Cmd::Radio);
-            self.queue = true;
-        }
-        let (fill, color) = if self.queue { (TEXT, BACKGROUND) } else { (glass(0.12), TEXT) };
-        if pill(ui, at + vec2(width + 8.0, 0.0), width, Some(QUEUE), "Up next", fill, color).0 {
-            self.queue = !self.queue;
+        let step = (row.right() - rate.right()) / 3.0;
+        for (i, (view, glyph, label)) in [(None, RADIO, "Radio"), (Some(View::Lyrics), MIC, "Lyrics"), (Some(View::Queue), QUEUE, "Up next")].into_iter().enumerate() {
+            let rect = Rect::from_min_size(pos2(rate.right() + 8.0 + step * i as f32, row.top()), vec2(step - 8.0, row.height()));
+            let on = view == Some(self.view);
+            let (clicked, fill) = tap(ui, rect, "action", label, if on { TEXT } else { glass(0.12) });
+            let color = if on { BACKGROUND } else { TEXT };
+            ui.painter().rect_filled(rect, 16, fill);
+            ui.painter().text(rect.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, glyph, icon(17.0), color);
+            ui.painter().text(rect.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, label, semibold(11.0), color);
+            if clicked {
+                self.followed = None;
+                self.view = match view {
+                    Some(_) if on => View::Cover,
+                    Some(view) => view,
+                    None => {
+                        self.player.send(Cmd::Radio);
+                        View::Queue
+                    }
+                };
+            }
         }
     }
 
@@ -868,13 +1018,85 @@ impl App {
         ui.painter().text(pos2(bar.right(), y), Align2::RIGHT_CENTER, clock(s.length), regular(13.0), DIM);
     }
 
+    /// The playing song's words, the line being sung in the middle; a tapped one is played from.
+    fn lyrics(&mut self, ui: &mut Ui, s: &mut State, track: &Track, area: Rect) {
+        let lyrics = match s.lyrics.get(&track.id) {
+            // Its length tells it from other versions.
+            None if s.length == 0.0 && s.loading => return self.spinner(ui, area.center()),
+            None if s.length == 0.0 => {
+                self.note(ui, area, "The lyrics come once the song plays.", DIM);
+                return;
+            }
+            None => {
+                s.lyrics.insert(track.id.clone(), None);
+                return self.player.send(Cmd::Lyrics(track.clone(), s.length));
+            }
+            Some(None) => return self.spinner(ui, area.center()),
+            Some(Some(Err(e))) => {
+                let under = self.note(ui, area, e, ERROR);
+                if pill(ui, pos2(area.center().x - 60.0, under.bottom() + 40.0), 120.0, None, "Try again", glass(0.12), TEXT).0 {
+                    self.player.send(Cmd::Lyrics(track.clone(), s.length));
+                }
+                return;
+            }
+            Some(Some(Ok(None))) => {
+                self.note(ui, area, "No lyrics for this song.", DIM);
+                return;
+            }
+            Some(Some(Ok(Some(l)))) => l.clone(),
+        };
+        let synced = lyrics.synced && self.settings.get(TIMING) == 0;
+        let (now, held) = ui.input(|i| (i.time, i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|at| area.contains(at))));
+        if held {
+            (self.held, self.followed) = (now, None);
+        }
+        // The player gives the position a few times a second; in between it runs on.
+        let position = s.position + if s.playing { (now - self.heard.1).min(0.5) } else { 0.0 };
+        let sung = lyrics.at(position + LEAD).filter(|_| synced);
+        let follow = synced && self.settled && now - self.held > LET_GO;
+        let size = [21.0, 26.0, 32.0][self.settings.get(SIZE)];
+        self.scroll(ui, area, ("lyrics", &track.id), |app, ui| {
+            // Room for the first and the last line to be in the middle.
+            let room = if synced { area.height() * 0.4 } else { 8.0 };
+            ui.add_space(room);
+            for (i, l) in lyrics.lines.iter().enumerate() {
+                let pause = l.text.is_empty();
+                let (text, font) = if pause && synced { (NOTE, icon(size)) } else { (l.text.as_str(), bold(size)) };
+                let text = wrapped(ui, ui.available_width() - 48.0, usize::MAX, text, font, Color32::PLACEHOLDER);
+                let (_, rect) = ui.allocate_space(vec2(ui.available_width(), text.size().y + size * 0.55));
+                if follow && i == sung.unwrap_or(0) && app.followed != Some(i) {
+                    app.followed = Some(i);
+                    ui.scroll_to_rect_animation(rect, Some(egui::Align::Center), egui::style::ScrollAnimation::duration(0.45));
+                }
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let lit = ui.ctx().animate_bool_with_time(ui.scope_id().with(("line", i)), sung == Some(i), 0.25);
+                // They fade towards the edges, the background being no one color.
+                let edge = (((rect.top() - area.top()).min(area.bottom() - rect.bottom()) + 24.0) / 40.0).clamp(0.0, 1.0);
+                let color = TEXT.gamma_multiply(edge * if synced { 0.38 + 0.62 * lit } else { 0.92 });
+                let color = if synced { tap(ui, rect, i, if pause { "Instrumental" } else { &l.text }, color) } else { (false, color) };
+                ui.painter().galley(pos2(rect.left() + 24.0, rect.center().y - text.size().y / 2.0), text, color.1);
+                if color.0 {
+                    // Shown there at once, before the player says so.
+                    s.position = l.start;
+                    app.held = f64::MIN;
+                    app.player.send(Cmd::Seek(l.start));
+                }
+            }
+            let (_, credit) = ui.allocate_space(vec2(ui.available_width(), 40.0));
+            line(ui, credit.left_center() + vec2(24.0, 0.0), 300.0, &format!("Lyrics from {}", lyrics.source), regular(13.0), DIM);
+            ui.add_space(room);
+        });
+    }
+
     fn queue(&mut self, ui: &mut Ui, s: &mut State, area: Rect) {
         let queue = std::mem::take(&mut s.queue);
         let index = s.index;
         self.scroll(ui, area, "queue", |app, ui| {
             for (i, t) in queue.iter().enumerate() {
                 let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));
-                if i == index && ui.data_mut(|d| d.get_temp::<usize>(Id::unique("queue at")) != Some(index)) {
+                if app.settled && i == index && ui.data_mut(|d| d.get_temp::<usize>(Id::unique("queue at")) != Some(index)) {
                     // The playing song comes into sight when it changes.
                     ui.data_mut(|d| d.insert_temp(Id::unique("queue at"), index));
                     ui.scroll_to_rect(rect, Some(egui::Align::Center));
@@ -933,7 +1155,10 @@ impl App {
         }
 
         let track = s.current().cloned();
-        self.now = track.as_ref().map(|t| t.id.clone());
+        let now = track.as_ref().map(|t| t.id.clone());
+        if self.now != now {
+            (self.now, self.followed, self.held) = (now, None, f64::MIN);
+        }
         let up = ctx.animate_bool_with_time_and_easing(Id::unique("open"), self.open && track.is_some(), 0.28, egui::emath::easing::cubic_out);
         if up < 1.0 {
             self.backdrop(ui, screen, screen, false);
@@ -956,7 +1181,11 @@ impl App {
         let opened = &mut self.opened[self.tab as usize];
         if let Some(page) = opened.last().cloned() {
             let back = pos2(content.left() + 24.0, content.top() + 24.0);
-            self.page(ui, s, &page, content);
+            if page.id == SETTINGS {
+                self.settings(ui, s, content);
+            } else {
+                self.page(ui, s, &page, content);
+            }
             ui.painter().circle_filled(back, 17.0, shade(0.45));
             // From the left edge inwards, as everywhere on an iPhone.
             let pulled = finger.is_some_and(|(from, to)| from.x < 24.0 && to.x - from.x > 70.0) && self.sideways == Some(true);
@@ -983,6 +1212,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lyrics::{Line, Lyrics};
     use crate::pages::Found;
     use egui::{Event, PointerButton, TouchDeviceId, TouchId, TouchPhase};
 
@@ -1090,6 +1320,67 @@ mod tests {
 
         phone.swipe(pos2(200.0, 200.0), pos2(200.0, 400.0));
         assert!(!phone.app.open);
+    }
+
+    /// The lyrics follow the song, and a line tapped is played from. Plain ones do neither.
+    #[test]
+    fn lyrics_follow_and_seek() {
+        let mut phone = Phone::new();
+        phone.app.player.send(Cmd::Play(vec![song("one")], 0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let lines = (0..40).map(|i| Line { start: f64::from(i) * 5.0, text: format!("line {i}") }).collect();
+        phone.app.player.state().lyrics.insert("one".into(), Some(Ok(Some(Lyrics { lines, synced: true, source: "" }.into()))));
+        phone.app.open = true;
+        // Lyrics is between Radio and Up next.
+        phone.tap(pos2(253.0, 852.0 - 34.0));
+        assert!(phone.app.view == View::Lyrics);
+        phone.app.player.send(Cmd::Seek(100.0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        for _ in 0..60 {
+            phone.frame(vec![]);
+        }
+        assert_eq!(phone.app.followed, Some(20));
+        // The line sung is in the middle; the one under it is the next.
+        let middle = pos2(150.0, (TOP + 852.0 - CONTROLS_LOW + 12.0) / 2.0);
+        phone.tap(middle + vec2(0.0, 48.0));
+        let at = phone.app.player.state().position;
+        assert!((at - 105.0).abs() < 1.0, "seeked to {at}");
+        // Closed, and open again further into the song.
+        phone.app.open = false;
+        for _ in 0..30 {
+            phone.frame(vec![]);
+        }
+        phone.app.player.send(Cmd::Seek(150.0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        phone.app.open = true;
+        for _ in 0..60 {
+            phone.frame(vec![]);
+        }
+        phone.tap(middle + vec2(0.0, 48.0));
+        let at = phone.app.player.state().position;
+        assert!((at - 155.0).abs() < 1.0, "seeked to {at}");
+        phone.app.settings.set(TIMING, 1);
+        phone.frame(vec![]);
+        phone.tap(middle);
+        assert!((phone.app.player.state().position - at).abs() < 3.0);
+    }
+
+    #[test]
+    fn settings_change_the_look() {
+        let mut phone = Phone::new();
+        phone.tap(pos2(393.0 - MARGIN - 12.0, TOP / 2.0));
+        assert_eq!(phone.app.opened[0].last(), Some(&Browse::new(SETTINGS)));
+        // "Classic", the right half under Look.
+        let look = TOP - 8.0 + HEADING + 48.0 + HEADING + 26.0 + 20.0;
+        phone.tap(pos2(300.0, look));
+        assert!(phone.app.settings.get(BACKDROP) == 2 && phone.app.accent == settings::ACCENTS[0]);
+        phone.tap(pos2(100.0, look));
+        assert!(phone.app.settings.get(BACKDROP) == 0 && phone.app.settings.accent().is_none());
+        // The font, while there's a brightness over it.
+        phone.tap(pos2(196.0, look + 84.0 * 4.0));
+        assert_eq!(phone.app.settings.get(FONT), 1);
+        phone.tap(pos2(24.0, 24.0));
+        assert!(phone.app.opened[0].is_empty());
     }
 
     /// Sideways moves the shelf alone; up from a card scrolls the page, not the shelf.

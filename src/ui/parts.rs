@@ -26,6 +26,9 @@ pub const RADIO: &str = "\u{e142}";
 pub const THUMB_UP: &str = "\u{e18a}";
 pub const THUMB_DOWN: &str = "\u{e189}";
 pub const DISC: &str = "\u{e494}";
+pub const GEAR: &str = "\u{e154}";
+pub const MIC: &str = "\u{e349}";
+pub const NOTE: &str = "\u{e122}";
 pub const SPARKLES: &str = "\u{e412}";
 
 /// The smallest thing a finger hits well, by Apple's guidelines.
@@ -40,14 +43,22 @@ pub fn shade(a: f32) -> Color32 {
     Color32::from_black_alpha((a * 255.0) as u8)
 }
 
-pub fn fonts(ctx: &egui::Context) {
+/// Regular, semibold and bold of each font in Settings.
+const FONTS: [[&[u8]; 3]; 3] = [
+    [include_bytes!("../../assets/fonts/Inter-Regular.ttf"), include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"), include_bytes!("../../assets/fonts/Inter-ExtraBold.ttf")],
+    [include_bytes!("../../assets/fonts/Figtree-Regular.ttf"), include_bytes!("../../assets/fonts/Figtree-SemiBold.ttf"), include_bytes!("../../assets/fonts/Figtree-ExtraBold.ttf")],
+    [include_bytes!("../../assets/fonts/DMSans-Regular.ttf"), include_bytes!("../../assets/fonts/DMSans-SemiBold.ttf"), include_bytes!("../../assets/fonts/DMSans-Bold.ttf")],
+];
+
+/// Write in font number `font`.
+pub fn fonts(ctx: &egui::Context, font: usize) {
     let mut fonts = egui::FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     for (family, name, bytes) in [
-        (FontFamily::Proportional, "inter", &include_bytes!("../../assets/fonts/Inter-Regular.ttf")[..]),
-        (FontFamily::Name("semibold".into()), "inter-semibold", include_bytes!("../../assets/fonts/Inter-SemiBold.ttf")),
-        (FontFamily::Name("bold".into()), "inter-bold", include_bytes!("../../assets/fonts/Inter-ExtraBold.ttf")),
-        (FontFamily::Name("icons".into()), "lucide", include_bytes!("../../assets/fonts/lucide.ttf")),
+        (FontFamily::Proportional, "regular", FONTS[font][0]),
+        (FontFamily::Name("semibold".into()), "semibold", FONTS[font][1]),
+        (FontFamily::Name("bold".into()), "bold", FONTS[font][2]),
+        (FontFamily::Name("icons".into()), "lucide", &include_bytes!("../../assets/fonts/lucide.ttf")[..]),
     ] {
         fonts.font_data.insert(name.into(), egui::FontData::from_static(bytes).into());
         fonts.families.insert(family, std::iter::once(name.to_owned()).chain(fallback.iter().cloned()).collect());
@@ -101,6 +112,26 @@ pub fn pill(ui: &Ui, at: Pos2, width: f32, glyph: Option<&str>, label: &str, fil
     }
     ui.painter().galley(pos2(left + lead, at.y - text.size().y / 2.0), text, color);
     (clicked, rect)
+}
+
+/// Options side by side across `rect`, the chosen one filled in; which one was tapped.
+pub fn segments(ui: &Ui, rect: Rect, title: &str, options: &[&str], chosen: Option<usize>) -> Option<usize> {
+    ui.painter().rect_filled(rect, 12, glass(0.09));
+    let width = rect.width() / options.len() as f32;
+    let mut tapped = None;
+    for (i, option) in options.iter().enumerate() {
+        let part = Rect::from_min_size(rect.min + vec2(width * i as f32, 0.0), vec2(width, rect.height()));
+        let on = chosen == Some(i);
+        let (clicked, color) = tap(ui, part, title, option, if on { BACKGROUND } else { TEXT });
+        if on {
+            ui.painter().rect_filled(part.shrink(3.0), 10, TEXT);
+        }
+        ui.painter().text(part.center(), Align2::CENTER_CENTER, option, semibold(14.0), color);
+        if clicked {
+            tapped = Some(i);
+        }
+    }
+    tapped
 }
 
 /// A play triangle `r` tall each way from its centroid, or pause bars while `playing`.
