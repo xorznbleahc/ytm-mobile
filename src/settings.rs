@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use egui::Color32;
 use serde_json::{Value, json};
 
+use crate::sound::eq;
 use crate::yt::Track;
 
 /// How a setting is changed.
@@ -49,10 +50,27 @@ settings! {
     SMART = "smart_shuffle", "Smart shuffle", "While shuffling, songs like the one playing are mixed in, one after every three. They go again when shuffle is switched off.", Switch, ONOFF, 0;
     AWAKE = "keep_screen_on", "Keep the screen on while music plays", "The phone doesn't lock by itself while a song plays and the app is open.", Switch, ONOFF, 0;
 
-    LOUDNESS = "normalization", "Volume normalization", "Turns loud songs down to one level: Loud leaves them louder, Quiet evens out more of them. Quiet songs aren't turned up.", Pick, &["Off", "Loud", "Normal", "Quiet"], 2;
+    GAPLESS = "gapless", "Gapless playback", "Play consecutive songs without a pause between them, for albums and live sets that run together.", Switch, ONOFF, 1;
+    CROSSFADE = "crossfade", "Crossfade songs", "Blend the end of each song into the start of the next.", Switch, ONOFF, 0;
+    CROSSFADE_LENGTH = "crossfade_length", "Crossfade length", "", Step, &["1 s", "2 s", "3 s", "4 s", "5 s", "6 s", "7 s", "8 s", "9 s", "10 s", "11 s", "12 s"], 4;
+    CROSSFADE_STYLE = "crossfade_style", "Crossfade style", "Blend at a steady rate, ease into and out of the fade, or switch the bass near the middle.", Pick, &["Linear", "Smooth", "Bass swap"], 0;
+    CROSSFADE_SKIPS = "crossfade_skips", "Crossfade when skipping", "Also fade into the next song when you skip ahead. Going back or picking a song still switches right away.", Switch, ONOFF, 0;
+    SKIP_SILENCE = "skip_silence", "Skip silence at the end", "When a song goes quiet for a few seconds in its second half, go on to the next one. Skips long silent endings and the hidden tracks after them.", Switch, ONOFF, 0;
+
+    LOUDNESS = "normalization", "Volume normalization", "Brings songs to one level: loud ones are turned down, quiet ones up. Loud is 3 dB above Normal, Quiet 5 dB below.", Pick, &["Off", "Loud", "Normal", "Quiet"], 2;
     PAUSE_FADE = "fade_pause", "Fade when pausing", "Turn the music down when you pause, and back up when you play again, over a fifth of a second.", Switch, ONOFF, 1;
     SPEED = "speed", "Speed", "", Step, &["0.5×", "0.75×", "0.9×", "1×", "1.1×", "1.25×", "1.5×", "1.75×", "2×"], 3;
     PITCH = "keep_pitch", "Keep the pitch", "Faster or slower without sounding higher or lower. Off, the pitch changes with the speed, like a record.", Switch, ONOFF, 1;
+    TRANSPOSE = "transpose", "Transpose", "Higher or lower by semitones, at the same speed. 12 is an octave. Songs sped up with their pitch kept can't go as low.", Step, &["-12", "-11", "-10", "-9", "-8", "-7", "-6", "-5", "-4", "-3", "-2", "-1", "0", "+1", "+2", "+3", "+4", "+5", "+6", "+7", "+8", "+9", "+10", "+11", "+12"], 12;
+    BASS = "bass_boost", "Bass boost", "Lifts the lows, on top of the equalizer.", Step, &["Off", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"], 0;
+    REVERB = "reverb", "Reverb", "Songs sound as if played in a room or a hall.", Step, &["Off", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"], 0;
+    ROOM = "reverb_room", "Room size", "", Pick, &["Room", "Hall", "Big hall"], 0;
+    CROSSFEED = "crossfeed", "Headphone crossfeed", "Let each ear hear a little of the other side's bass, as from speakers in front of you, so songs panned hard to one side are easier on the ears over headphones.", Pick, &["Off", "Light", "Medium", "Strong"], 0;
+    MONO = "mono", "Mono audio", "Play both channels in each ear: for one earbud, or hearing in one ear.", Switch, ONOFF, 0;
+    BALANCE = "balance", "Balance", "Move the sound toward the left or right ear. It stays as loud overall: the side it moves toward gets louder as the other gets quieter.", Step, &["L 100", "L 90", "L 80", "L 70", "L 60", "L 50", "L 40", "L 30", "L 20", "L 10", "Center", "R 10", "R 20", "R 30", "R 40", "R 50", "R 60", "R 70", "R 80", "R 90", "R 100"], 10;
+
+    EQUALIZER = "equalizer", "Equalizer", "Shape the sound from deep bass to treble.", Switch, ONOFF, 0;
+    NO_CLIP = "eq_no_clip", "Prevent clipping", "Turn everything down by as much as the bands boost, so loud songs are less likely to crackle.", Switch, ONOFF, 1;
 
     HIGHLIGHT = "lyrics_timing", "Highlight", "", Pick, &["Word by word", "Whole lines", "Plain text"], 0;
     SIZE = "lyrics_size", "Text size", "", Pick, &["Small", "Medium", "Large"], 1;
@@ -139,6 +157,8 @@ pub const THEMES: [(&str, usize, usize); 2] = [("Aeri", 0, 0), ("Classic", 1, 2)
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     chosen: [usize; ALL.len()],
+    /// The equalizer's, in dB.
+    pub bands: eq::Gains,
     /// By ID, with the name to show.
     pub hidden_artists: Vec<(String, String)>,
     pub hidden_songs: Vec<(String, String)>,
@@ -164,8 +184,11 @@ impl Settings {
         let list = |key: &str| saved[key].as_array().cloned().unwrap_or_default();
         let named = |key: &str| list(key).iter().filter_map(|v| Some((v[0].as_str()?.to_owned(), v[1].as_str()?.to_owned()))).collect();
         let codes = |key: &str| list(key).iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        let bands = saved["eq_bands"].as_array();
+        let band = |i: usize| bands.and_then(|b| b.get(i)?.as_f64()).map_or(0.0, |db| (db as f32).clamp(-eq::MAX_DB, eq::MAX_DB));
         Self {
             chosen,
+            bands: std::array::from_fn(band),
             hidden_artists: named("hidden_artists"),
             hidden_songs: named("hidden_songs"),
             no_latin: codes("lyrics_no_latin"),
@@ -182,6 +205,7 @@ impl Settings {
         for (key, list) in [("lyrics_no_latin", &self.no_latin), ("lyrics_no_translation", &self.no_translation)] {
             v.insert(key.into(), json!(list));
         }
+        v.insert("eq_bands".into(), json!(self.bands));
         if let Some(channel) = &self.channel {
             v.insert("channel".into(), json!(channel.as_deref().unwrap_or_default()));
         }
@@ -219,6 +243,7 @@ impl Settings {
     /// Every setting as it started; what's hidden and the channel stay.
     pub fn reset(&mut self) {
         self.chosen = Self::read(&Value::Null).chosen;
+        self.bands = Default::default();
         self.no_latin.clear();
         self.no_translation.clear();
     }
@@ -295,12 +320,15 @@ mod tests {
         s.set(ACCENT, 1);
         s.hidden_artists.push(("UC1".into(), "Someone".into()));
         s.no_latin.push("ja".into());
+        s.bands[1] = -4.5;
         s.channel = Some(None);
         let mut file = s.written();
         assert_eq!(Settings::read(&file), s);
         file["font"] = json!("Gone");
         file["accent"] = json!(7);
         assert_eq!(Settings::read(&file).chosen, new.chosen);
+        file["eq_bands"] = json!([99, "x"]);
+        assert_eq!(Settings::read(&file).bands[..3], [eq::MAX_DB, 0.0, 0.0]);
         // What versions before this one wrote.
         let old = Settings::read(&json!({"lyrics_timing": "Plain text", "lyrics_delay": "+0.2"}));
         assert!(old.get(HIGHLIGHT) == 2 && old.delay() == 0.2);

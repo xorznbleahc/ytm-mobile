@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::output::{self, Snapshot, Sound};
+use crate::output;
 use crate::art::{self, Art};
 use crate::login;
 use crate::lyrics::Lyrics;
 use crate::translate::Extras;
 use crate::pages::{self, Browse, Channel, Found, Page, Rating};
 use crate::settings::{self, Settings};
+use crate::sound::{self, Snapshot, Sound};
 use crate::yt::{Api, Source, Track, sized};
 
 /// How soon a failed look-up of the next song's stream is tried again.
@@ -25,6 +26,10 @@ const FRESH: Duration = Duration::from_secs(4 * 3600);
 const RESTART: f64 = 3.0;
 /// How often Google is asked for the session's newer cookies.
 const REFRESH: Duration = Duration::from_secs(600);
+/// The next song is got ready this long before this one ends (s).
+const EARLY: f64 = 40.0;
+/// The most a quiet song is turned up (dB): past this its peaks would be held down all the time.
+const MAX_BOOST: f32 = 6.0;
 /// How often the queue and the place in it are written down while a song plays.
 const NOTED: Duration = Duration::from_secs(10);
 /// A song counts as listened to after this many seconds.
@@ -82,8 +87,9 @@ pub enum Cmd {
     Cover(String),
     /// The song loaded as this number played to its end, or couldn't go on.
     Ended(u64),
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     Failed(u64, String),
+    /// The one got ready as this number plays now, right after the one before it.
+    Went(u64),
     Found(u64, Result<Found, String>),
     Opened(Browse, Result<Page, String>),
     After(Browse, Option<serde_json::Value>),
@@ -315,10 +321,11 @@ impl Player {
         }
         let state = Arc::new(Mutex::new(state));
         output::init(tx.clone(), ctx.clone());
-        output::sound(sound(&settings));
-        let api = Arc::new(Api::new(settings.clone())?);
-        let engine = Engine { settings, awake: false, asked: None, noted: Instant::now(), heard: 0, api, tx: tx.clone(), state: state.clone(), ctx, load: 0, search: 0, streams: HashMap::new(), waiting: None, retried: false };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        sound::init(tx.clone(), runtime.handle().clone())?;
+        sound::set(sound(&settings));
+        let api = Arc::new(Api::new(settings.clone())?);
+        let engine = Engine { settings, awake: false, asked: None, noted: Instant::now(), heard: 0, api, tx: tx.clone(), state: state.clone(), ctx, load: 0, loads: 0, ready: None, search: 0, streams: HashMap::new(), waiting: None, retried: false };
         std::thread::Builder::new().name("player".into()).spawn(move || runtime.block_on(engine.run(rx)))?;
         Ok(Self { tx, state })
     }
@@ -348,6 +355,9 @@ struct Engine {
     ctx: egui::Context,
     /// Counts loads and searches, so a late answer about an earlier one is told apart.
     load: u64,
+    loads: u64,
+    /// The song got ready to go on with: its load's number, and its place in the queue.
+    ready: Option<(u64, usize, String)>,
     search: u64,
     streams: HashMap<String, (Stream, Instant)>,
     /// The song to start, and where, once its stream is known.
@@ -396,7 +406,11 @@ impl Engine {
 
     /// Whether anything shown changed.
     fn tick(&mut self) -> bool {
-        let Snapshot { load, position, length, playing } = output::snapshot();
+        let Snapshot { load, position, length, playing, .. } = {
+            let now = sound::snapshot();
+            output::look(now);
+            now
+        };
         // Nothing has been loaded yet: the last start's queue keeps its place.
         if load != self.load || self.load == 0 || self.waiting.is_some() {
             return false;
@@ -414,6 +428,9 @@ impl Engine {
         }
         // The next song's stream is known early, so it starts at once: iOS suspends a
         // locked phone's app soon after the sound stops.
+        let after = if s.repeat == Repeat::One { Some(s.index) } else { s.next() };
+        let near = s.length > 0.0 && s.length - position < EARLY * f64::from(settings::SPEEDS[self.settings.get(settings::SPEED)]).max(1.0);
+        let ready = after.filter(|_| near || self.ready.is_some()).map(|i| (i, s.queue[i].id.clone()));
         let next = s.next().filter(|_| playing).map(|i| s.queue[i].id.clone());
         // So are the songs that go on after the queue.
         let last = s.current().filter(|t| playing && next.is_none() && s.repeat == Repeat::Off && self.settings.on(settings::AUTOPLAY) && self.asked.as_ref() != Some(&t.id)).map(|t| t.id.clone());
@@ -439,7 +456,39 @@ impl Engine {
         {
             self.resolve(id);
         }
+        self.get_ready(ready);
         changed
+    }
+
+    /// Have this song of the queue ready to go on with, in place of any other.
+    fn get_ready(&mut self, next: Option<(usize, String)>) {
+        let s = &self.settings;
+        let next = next.filter(|_| s.on(settings::GAPLESS) || s.on(settings::CROSSFADE));
+        if let (Some((_, was, had)), Some((index, id))) = (&mut self.ready, &next)
+            && had == id
+        {
+            // The queue may have changed around it.
+            *was = *index;
+            return;
+        }
+        let source = next.as_ref().and_then(|(_, id)| self.source(id));
+        match (next, source) {
+            (Some((index, id)), Some(source)) => {
+                self.loads += 1;
+                sound::queue(Some((self.loads, &source, volume(&self.settings, &source))));
+                self.ready = Some((self.loads, index, id));
+            }
+            _ if self.ready.take().is_some() => sound::queue(None),
+            _ => {}
+        }
+    }
+
+    /// A song's stream, if it's known and still good.
+    fn source(&self, id: &str) -> Option<Source> {
+        match self.streams.get(id) {
+            Some((Stream::Ready(source), when)) if when.elapsed() < FRESH => Some(source.clone()),
+            _ => None,
+        }
     }
 
     fn handle(&mut self, cmd: Cmd) {
@@ -490,7 +539,7 @@ impl Engine {
             Cmd::Disliked(id) => {
                 let here = self.state.lock().unwrap().current().is_some_and(|t| t.id == id);
                 if here && self.settings.on(settings::DISLIKE_SKIPS) {
-                    self.step();
+                    self.step(false);
                 }
             }
             Cmd::Search(query) => {
@@ -672,10 +721,10 @@ impl Engine {
                 } else if idle && any {
                     self.go(index);
                 } else if any && self.waiting.is_none() {
-                    output::toggle();
+                    sound::toggle();
                 }
             }
-            Cmd::Next => self.step(),
+            Cmd::Next => self.step(self.settings.on(settings::CROSSFADE_SKIPS)),
             Cmd::Previous => {
                 let s = self.state.lock().unwrap();
                 let (index, restart) = (s.index, s.position > RESTART || s.index == 0);
@@ -689,7 +738,22 @@ impl Engine {
                 drop(s);
                 match again {
                     Some(index) => self.go(index),
-                    None => self.step(),
+                    None => self.step(false),
+                }
+            }
+            Cmd::Went(load) => {
+                let Some((_, index, id)) = self.ready.take_if(|(ready, ..)| *ready == load) else { return };
+                let s = self.state.lock().unwrap();
+                // Taken out of the queue just now.
+                let index = s.queue.get(index).filter(|t| t.id == id).map(|_| index).or_else(|| s.queue.iter().position(|t| t.id == id));
+                drop(s);
+                log::info!("went on to song {load}{}", output::place());
+                match index.and_then(|index| self.arrive(index, 0.0)) {
+                    Some(track) => {
+                        self.load = load;
+                        output::describe(&track);
+                    }
+                    None => self.step(false),
                 }
             }
             Cmd::Failed(load, e) if load == self.load && self.waiting.is_none() => {
@@ -799,7 +863,7 @@ impl Engine {
         let old = std::mem::replace(&mut self.settings, new);
         let new = &self.settings;
         self.api.set(new.clone());
-        output::sound(sound(new));
+        sound::set(sound(new));
         let changed = |setting| old.get(setting) != new.get(setting);
         let mut s = self.state.lock().unwrap();
         if !old.same_songs(new) || old.channel != new.channel {
@@ -813,19 +877,15 @@ impl Engine {
         if [settings::FIRST, settings::UNISON, settings::LRCLIB, settings::YOUTUBE, settings::NETEASE].into_iter().any(changed) {
             s.lyrics.clear();
         }
-        let source = s.current().and_then(|t| match self.streams.get(&t.id) {
-            Some((Stream::Ready(source), _)) => Some(source.clone()),
-            _ => None,
-        });
+        let now = s.current().map(|t| t.id.clone());
         let cover = s.current().and_then(large_cover).filter(|_| changed(settings::HIDE_COVERS));
         let smart = changed(settings::SMART);
         if smart {
             s.unmix();
         }
         drop(s);
-        if let Some(source) = source {
-            output::volume(volume(&self.settings, &source));
-        }
+        let loud = |id: Option<&String>| id.and_then(|id| self.source(id)).map(|source| volume(&self.settings, &source));
+        sound::volume(loud(now.as_ref()), loud(self.ready.as_ref().map(|(.., id)| id)));
         if let Some(url) = cover {
             self.cover(url);
         }
@@ -856,17 +916,18 @@ impl Engine {
         let s = self.state.lock().unwrap();
         let (index, at) = (s.index, s.position);
         drop(s);
-        self.go_from(index, at);
+        self.go_from(index, at, false);
     }
 
-    fn step(&mut self) {
+    /// On to the next song, fading into it with `fade`.
+    fn step(&mut self, fade: bool) {
         let s = self.state.lock().unwrap();
         let next = s.next();
         drop(s);
         if let Some(next) = next {
-            self.go(next);
+            self.go_from(next, 0.0, fade);
         } else {
-            output::pause();
+            sound::pause();
             self.seek(0.0);
         }
     }
@@ -875,19 +936,34 @@ impl Engine {
         self.state.lock().unwrap().position = to;
         match &mut self.waiting {
             Some((_, at)) => *at = to,
-            None => output::seek(to),
+            None => sound::seek(to),
         }
     }
 
     /// Play the queue's song `index` from its start.
     fn go(&mut self, index: usize) {
-        self.go_from(index, 0.0);
+        self.go_from(index, 0.0, false);
     }
 
-    fn go_from(&mut self, index: usize, at: f64) {
+    fn go_from(&mut self, index: usize, at: f64, fade: bool) {
+        let Some(track) = self.arrive(index, at) else { return };
+        // A new number at once: whatever the last song still reports is about the last song.
+        self.loads += 1;
+        self.load = self.loads;
+        sound::leave(self.load, fade);
+        output::describe(&track);
+        self.begin(track.id, at);
+        // What was to come after the last song isn't what comes after this one.
+        if self.ready.take().is_some() {
+            sound::queue(None);
+        }
+    }
+
+    /// The queue's song `index` is the one that plays now.
+    fn arrive(&mut self, index: usize, at: f64) -> Option<Track> {
         self.retried = false;
         let mut s = self.state.lock().unwrap();
-        let Some(track) = s.queue.get(index).cloned() else { return };
+        let track = s.queue.get(index).cloned()?;
         s.index = index;
         s.position = at;
         s.played.insert(track.id.clone());
@@ -903,23 +979,17 @@ impl Engine {
                 }
             });
         }
-        // A new number at once: whatever the last song still reports is about the last song.
-        self.load += 1;
-        output::describe(self.load, &track);
         if let Some(url) = large_cover(&track) {
             self.cover(url);
         }
-        self.begin(track.id, at);
         self.noted = Instant::now();
         settings::keep("queue", &self.state.lock().unwrap().written());
+        Some(track)
     }
 
     /// Start song `id` at `at` seconds, now if its stream is known, else once it is.
     fn begin(&mut self, id: String, at: f64) {
-        let known = match self.streams.get(&id) {
-            Some((Stream::Ready(source), when)) if when.elapsed() < FRESH => Some(source.clone()),
-            _ => None,
-        };
+        let known = self.source(&id);
         let mut s = self.state.lock().unwrap();
         (s.error, s.note) = (None, None);
         s.loading = known.is_none();
@@ -927,8 +997,7 @@ impl Engine {
         match known {
             Some(source) => {
                 self.waiting = None;
-                output::volume(volume(&self.settings, &source));
-                output::load(self.load, &source, at);
+                sound::load(self.load, &source, at, volume(&self.settings, &source));
             }
             None => {
                 self.waiting = Some((id.clone(), at));
@@ -975,14 +1044,30 @@ impl Engine {
 }
 
 fn sound(s: &Settings) -> Sound {
-    Sound { speed: settings::SPEEDS[s.get(settings::SPEED)], keep_pitch: s.on(settings::PITCH), fade: s.on(settings::PAUSE_FADE) }
+    use settings::*;
+    use sound::{Style, reverb::RoomSize, stereo};
+    Sound {
+        speed: SPEEDS[s.get(SPEED)],
+        keep_pitch: s.on(PITCH),
+        semitones: s.get(TRANSPOSE) as i32 - 12,
+        pause_fade: s.on(PAUSE_FADE),
+        crossfade: s.on(CROSSFADE).then(|| (s.get(CROSSFADE_LENGTH) as f64 + 1.0, [Style::Linear, Style::Smooth, Style::BassSwap][s.get(CROSSFADE_STYLE)])),
+        skip_silence: s.on(SKIP_SILENCE),
+        limit: s.get(LOUDNESS) != 0,
+        eq: s.on(EQUALIZER).then_some(s.bands),
+        no_clip: s.on(NO_CLIP),
+        bass: s.get(BASS) as u8 * 10,
+        reverb: s.get(REVERB) as u8 * 10,
+        room: RoomSize::ALL[s.get(ROOM)],
+        stereo: stereo::Settings { crossfeed: stereo::Crossfeed::ALL[s.get(CROSSFEED)], mono: s.on(MONO), balance: (s.get(BALANCE) as i8 - 10) * 10 },
+    }
 }
 
-/// How loud a song plays, 0 to 1. Apple's player turns songs down, never up.
+/// How loud a song plays: 1 is as it was made.
 fn volume(s: &Settings, source: &Source) -> f32 {
     // Aeri's levels, in dB over YouTube's.
     let level = [None, Some(3.0), Some(0.0), Some(-5.0)][s.get(settings::LOUDNESS)];
-    level.zip(source.loudness).map_or(1.0, |(level, loudness): (f32, f32)| 10f32.powf((level - loudness).min(0.0) / 20.0))
+    level.zip(source.loudness).map_or(1.0, |(level, loudness): (f32, f32)| 10f32.powf((level - loudness).min(MAX_BOOST) / 20.0))
 }
 
 pub fn large_cover(t: &Track) -> Option<String> {
@@ -1074,11 +1159,12 @@ mod tests {
     }
 
     #[test]
-    fn songs_are_only_turned_down() {
+    fn songs_are_brought_to_one_level() {
         let mut settings = Settings::load();
         let at = |settings: &Settings, loudness| volume(settings, &Source { loudness, ..Default::default() });
         assert!((at(&settings, Some(6.0)) - 0.501).abs() < 0.001);
-        assert_eq!([at(&settings, Some(-4.0)), at(&settings, None)], [1.0, 1.0]);
+        assert!((at(&settings, Some(-4.0)) - 1.585).abs() < 0.001 && (at(&settings, Some(-20.0)) - 1.995).abs() < 0.001);
+        assert_eq!(at(&settings, None), 1.0);
         settings.set(settings::LOUDNESS, 0);
         assert_eq!(at(&settings, Some(6.0)), 1.0);
     }

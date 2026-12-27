@@ -58,6 +58,6 @@ shot 5-sign-in "$2"
 grep ytm_mobile "$2/playlist.txt" "$2/short.txt" "$2/sign-in.txt" || true
 grep -q "keyboard up" "$2/playlist.txt"
 grep -q "playing in the background" "$2/playlist.txt"
-test "$(grep -c "starting song .* in the background" "$2/short.txt")" -ge 2
+test "$(grep -c "\(starting\|went on to\) song .* in the background" "$2/short.txt")" -ge 2
 grep -q "player solves" "$2/sign-in.txt"
 grep -q "sign-in page shown" "$2/sign-in.txt"

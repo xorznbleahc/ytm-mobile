@@ -1516,8 +1516,8 @@ mod tests {
         let mut phone = Phone::new();
         phone.tap(pos2(393.0 - MARGIN - 12.0, TOP / 2.0));
         assert_eq!(phone.app.opened[0].last(), Some(&Browse::new(options::SETTINGS)));
-        // Themes, the first under Look: past the search field and Listening's four.
-        phone.tap(pos2(150.0, 102.0 + 42.0 + 4.0 * 54.0 + 42.0 + 27.0));
+        // Themes, the first under Look: past the search field and Listening's five.
+        phone.tap(pos2(150.0, 102.0 + 42.0 + 5.0 * 54.0 + 42.0 + 27.0));
         assert_eq!(phone.app.opened[0].len(), 2);
         // "Classic", the right half of the first row.
         let look = TOP + 94.0;
@@ -1620,5 +1620,23 @@ mod tests {
         assert!(phone.app.opened[0].is_empty());
         phone.tap(pos2(330.0, 830.0));
         assert!(phone.app.tab == Tab::Library);
+    }
+
+    /// A finger up or down on one sets it, in place of scrolling the page.
+    #[test]
+    fn the_equalizers_sliders_follow_a_finger() {
+        let mut phone = Phone::new();
+        phone.app.settings.set(settings::EQUALIZER, 1);
+        phone.app.opened[0] = vec![Browse::new(options::SETTINGS), Browse::new(format!("{}Equalizer", options::SETTINGS))];
+        // The one for 1 kHz, and the ends of its track.
+        let at = |y: f32| pos2(214.0, y);
+        phone.swipe(at(513.0), at(430.0));
+        assert_eq!(phone.app.settings.bands, [0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0]);
+        // Still where it was, so the page didn't move.
+        phone.swipe(at(443.0), at(583.0));
+        assert_eq!(phone.app.settings.bands[5], -12.0);
+        // "Bass boost".
+        phone.tap(pos2(139.0, 218.0));
+        assert_eq!(phone.app.settings.bands, crate::sound::eq::PRESETS[1].1);
     }
 }

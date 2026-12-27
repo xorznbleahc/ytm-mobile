@@ -7,6 +7,7 @@ use super::{App, FIELD, MARGIN, TOP, vector};
 use crate::pages::Browse;
 use crate::player::{Cmd, State};
 use crate::settings::{self, *};
+use crate::sound::eq;
 
 /// Settings and its pages open over a tab as others do, under IDs that start with this.
 pub const SETTINGS: &str = "settings";
@@ -15,6 +16,7 @@ const LISTENED: &str = "settings: listening history";
 // Lucide's outlines (ISC) that the icon font hasn't got.
 const SHIELD: &str = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z";
 const PALETTE: &str = "M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2zM13 6.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0M17 10.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0M8 7.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0M6 12.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0";
+const SLIDERS: &str = "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4";
 const PAINTBRUSH: &str = "M14.622 17.897l-10.68-2.913M18.376 2.622a1 1 0 1 1 3.002 3.002L17.36 9.643a.5.5 0 0 0 0 .707l.944.944a2.41 2.41 0 0 1 0 3.408l-.944.944a.5.5 0 0 1-.707 0L8.354 7.348a.5.5 0 0 1 0-.707l.944-.944a2.41 2.41 0 0 1 3.408 0l.944.944a.5.5 0 0 0 .707 0zM9 8c-1.804 2.71-3.97 3.46-6.583 3.948a.507.507 0 0 0-.302.819l7.32 8.883a1 1 0 0 0 1.185.204C12.735 20.405 16 16.792 16 15";
 const WRENCH: &str = "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z";
 const INFO: &str = "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0M12 16v-4M12 8h.01";
@@ -35,6 +37,8 @@ struct Category {
 #[derive(Clone, Copy, PartialEq)]
 enum Row {
     Set(usize),
+    Presets,
+    Bands,
     Looks,
     /// Whether lyrics in some languages are left in their own letters, or untranslated.
     AsIs { latin: bool },
@@ -61,8 +65,18 @@ const GROUPS: [(&str, &[Category]); 4] = [
     (
         "Listening",
         &[
-            Category { title: "Playback", glyph: Glyph::Font(PLAY), sections: &[("", &[Set(AUTOPLAY), Set(PICK_UP), Set(RESUME), Set(AWAKE)]), ("Shuffle", &[Set(SMART), Set(UNPLAYED)])] },
-            Category { title: "Sound", glyph: Glyph::Font(VOLUME), sections: &[("Volume", &[Set(LOUDNESS), Set(PAUSE_FADE)]), ("Speed and pitch", &[Set(SPEED), Set(PITCH)])] },
+            Category { title: "Playback", glyph: Glyph::Font(PLAY), sections: &[("", &[Set(AUTOPLAY), Set(PICK_UP), Set(RESUME), Set(AWAKE)]), ("Between songs", &[Set(GAPLESS), Set(CROSSFADE), Set(CROSSFADE_LENGTH), Set(CROSSFADE_STYLE), Set(CROSSFADE_SKIPS), Set(SKIP_SILENCE)]), ("Shuffle", &[Set(SMART), Set(UNPLAYED)])] },
+            Category {
+                title: "Sound",
+                glyph: Glyph::Font(VOLUME),
+                sections: &[
+                    ("Volume", &[Set(LOUDNESS), Set(PAUSE_FADE)]),
+                    ("Speed and pitch", &[Set(SPEED), Set(PITCH), Set(TRANSPOSE)]),
+                    ("Effects", &[Set(BASS), Set(REVERB), Set(ROOM)]),
+                    ("Left and right", &[Set(CROSSFEED), Set(MONO), Set(BALANCE)]),
+                ],
+            },
+            Category { title: "Equalizer", glyph: Glyph::Outline(SLIDERS), sections: &[("", &[Set(EQUALIZER)]), ("Bands", &[Row::Presets, Row::Bands, Set(NO_CLIP)])] },
             Category {
                 title: "Lyrics",
                 glyph: Glyph::Font(MIC),
@@ -123,6 +137,8 @@ impl Row {
         match self {
             Set(i) => (ALL[i].title, ALL[i].about),
             Text(title, about) => (title, about),
+            Self::Presets => ("Preset", ""),
+            Self::Bands => ("Bands", "In dB, from bass to treble. Tap one twice to set it back to 0."),
             Self::Looks => ("Look", "Aeri takes its colors from the cover. Classic is red on plain black."),
             Self::AsIs { latin: false } => ("Don't translate these languages", "Where the lyrics' source says which one it is."),
             Self::AsIs { latin: true } => ("Don't romanize these languages", "Where the lyrics' source says which one it is."),
@@ -146,6 +162,9 @@ impl Row {
             // A plain one has no picture to dim.
             Set(BRIGHTNESS | DIM_BRIGHT) => s.get(BACKDROP) != 2,
             Set(WAVE | GLOW | DELAY) => s.get(HIGHLIGHT) != 2,
+            Set(CROSSFADE_LENGTH | CROSSFADE_STYLE | CROSSFADE_SKIPS) => s.on(CROSSFADE),
+            Set(ROOM) => s.get(REVERB) != 0,
+            Self::Presets | Self::Bands | Set(NO_CLIP) => s.on(EQUALIZER),
             Set(EXTRA_SIZE) => s.get(TRANSLATION) != 0 || s.get(LATIN) != 0,
             Self::AsIs { latin } => s.get(if latin { LATIN } else { TRANSLATION }) != 0,
             Self::Channel => signed_in,
@@ -300,6 +319,20 @@ impl App {
         match row {
             Set(_) => {}
             Text(..) => _ = words(ui, title, about, 0.0),
+            Row::Presets => {
+                words(ui, title, about, 0.0);
+                let on = eq::preset_name(&self.settings.bands);
+                if let Some(i) = flow(ui, title, &eq::PRESETS.map(|(name, _)| name), |i| on == Some(eq::PRESETS[i].0)) {
+                    self.settings.bands = eq::PRESETS[i].1;
+                    self.apply();
+                }
+            }
+            Row::Bands => {
+                words(ui, title, about, 0.0);
+                if bands(ui, &mut self.settings.bands, self.accent) {
+                    self.apply();
+                }
+            }
             Row::Looks => {
                 let rect = words(ui, title, about, 0.0);
                 let on = THEMES.iter().position(|(_, accent, backdrop)| self.settings.get(ACCENT) == *accent && self.settings.get(BACKDROP) == *backdrop);
@@ -576,6 +609,39 @@ fn step(ui: &Ui, at: Pos2, title: &str, options: &[&str], chosen: usize) -> Opti
         }
     }
     tapped
+}
+
+/// The equalizer's sliders, each with its gain over it and its frequency under it; whether
+/// one was moved.
+fn bands(ui: &mut Ui, gains: &mut eq::Gains, accent: Color32) -> bool {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 214.0));
+    let rect = rect.shrink2(vec2(8.0, 0.0));
+    let wide = rect.width() / gains.len() as f32;
+    let mut moved = false;
+    for (i, (gain, hz)) in gains.iter_mut().zip(eq::BANDS).enumerate() {
+        let column = Rect::from_min_size(rect.min + vec2(wide * i as f32, 0.0), vec2(wide, rect.height() - 10.0));
+        let track = Rect::from_x_y_ranges(column.x_range(), column.top() + 32.0..=column.bottom() - 32.0);
+        let r = ui.interact(column, ui.scope_id().with(("band", i)), egui::Sense::click_and_drag());
+        let was = *gain;
+        if r.double_clicked() {
+            *gain = 0.0;
+        } else if let Some(at) = r.interact_pointer_pos().filter(|_| r.dragged()) {
+            // By half a dB.
+            *gain = (egui::remap_clamp(at.y, track.y_range(), eq::MAX_DB..=-eq::MAX_DB) * 2.0).round() / 2.0;
+        }
+        moved |= *gain != was;
+        let name = if hz < 1000.0 { format!("{hz:.0}") } else { format!("{:.0}k", hz / 1000.0) };
+        r.widget_info(|| egui::WidgetInfo::slider(true, f64::from(*gain), format!("{name} Hz")));
+        let y = |db: f32| egui::remap(db, -eq::MAX_DB..=eq::MAX_DB, track.bottom()..=track.top());
+        let bar = |from: f32, to: f32| Rect::from_x_y_ranges(track.center().x - 2.0..=track.center().x + 2.0, from.min(to)..=from.max(to));
+        ui.painter().rect_filled(bar(track.top(), track.bottom()), 2, glass(0.14));
+        ui.painter().rect_filled(bar(y(0.0), y(*gain)), 2, accent);
+        ui.painter().circle_filled(pos2(track.center().x, y(*gain)), if r.dragged() { 11.0 } else { 9.0 }, Color32::WHITE);
+        let label = if *gain == 0.0 { "0".into() } else { format!("{gain:+}") };
+        ui.painter().text(pos2(track.center().x, column.top() + 8.0), Align2::CENTER_CENTER, label, regular(11.5), if *gain == 0.0 { DIM } else { TEXT });
+        ui.painter().text(pos2(track.center().x, column.bottom() - 8.0), Align2::CENTER_CENTER, name, regular(11.5), DIM);
+    }
+    moved
 }
 
 /// Options one after another over as many lines as they take; which one was tapped.

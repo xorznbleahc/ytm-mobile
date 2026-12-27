@@ -68,12 +68,11 @@ impl Track {
 
 /// Where a song plays from.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub struct Source {
     pub url: String,
     /// The browser its address was made for.
     pub agent: Option<&'static str>,
-    /// Seconds, where Apple's player reads the file's length wrong.
+    /// Seconds, where it's told.
     pub length: Option<f64>,
     /// In dB over the level YouTube plays songs at, where it says.
     pub loudness: Option<f32>,

@@ -12,6 +12,7 @@ mod pages;
 mod player;
 mod settings;
 mod shader;
+mod sound;
 mod translate;
 mod tv;
 mod ui;
