@@ -1,5 +1,7 @@
 //! The pieces every screen is made of: Aeri's fonts, colors, icons and rows that swipe.
 
+use std::cell::Cell;
+
 use crate::settings::{FONT, LYRICS_FONT, Settings};
 use egui::{Align2, Color32, FontFamily, FontId, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
 
@@ -39,6 +41,25 @@ pub const SPARKLES: &str = "\u{e412}";
 
 /// The smallest thing a finger hits well, by Apple's guidelines.
 pub const TOUCH: f32 = 44.0;
+
+thread_local! {
+    static INK: Cell<[Color32; 2]> = const { Cell::new([TEXT, DIM]) };
+}
+
+/// Write in these colors from here on: the theme's.
+pub fn write_in(text: [Color32; 2]) {
+    INK.set(text);
+}
+
+/// Text's color.
+pub fn ink() -> Color32 {
+    INK.get()[0]
+}
+
+/// The quieter one, for what matters less.
+pub fn soft() -> Color32 {
+    INK.get()[1]
+}
 
 /// White at `a` opacity, for controls and panels.
 pub fn glass(a: f32) -> Color32 {
@@ -138,9 +159,9 @@ pub fn segments(ui: &Ui, rect: Rect, title: &str, options: &[&str], chosen: Opti
     for (i, option) in options.iter().enumerate() {
         let part = Rect::from_min_size(rect.min + vec2(width * i as f32, 0.0), vec2(width, rect.height()));
         let on = chosen == Some(i);
-        let (clicked, color) = tap(ui, part, title, option, if on { BACKGROUND } else { TEXT });
+        let (clicked, color) = tap(ui, part, title, option, if on { BACKGROUND } else { ink() });
         if on {
-            ui.painter().rect_filled(part.shrink(3.0), 10, TEXT);
+            ui.painter().rect_filled(part.shrink(3.0), 10, ink());
         }
         ui.painter().text(part.center(), Align2::CENTER_CENTER, option, semibold(14.0), color);
         if clicked {

@@ -6,6 +6,7 @@
 use std::sync::LazyLock;
 
 use egui::{Color32, Context, FontId, Id, Rect, vec2};
+use serde::Deserialize;
 
 pub use super::parts::{glass, regular, shade};
 
@@ -71,7 +72,8 @@ pub fn vgradient(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Colo
     painter.add(mesh);
 }
 /// A soft ellipse of colour, placed in fractions of the view.
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(default)]
 pub struct Overlay {
     pub color: String,
     pub alpha: f32,
@@ -88,7 +90,8 @@ impl Default for Overlay {
 }
 
 /// Where other singers' lines go.
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AgentAlign {
     /// v2 and v3 on the right, v1000 (everyone) in the middle.
     #[default]
@@ -99,7 +102,8 @@ pub enum AgentAlign {
     OnlyV1Left,
 }
 
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Weight {
     Regular,
     Semibold,
@@ -114,7 +118,8 @@ pub enum Weight {
     ExtraBold,
 }
 
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Fill {
     /// Soft per-character karaoke wipe on word-timed lyrics. Line-timed ones fade in whole.
     #[default]
@@ -125,7 +130,8 @@ pub enum Fill {
     Line,
 }
 
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Instrumental {
     /// Better Lyrics' music note filling with a wave.
     #[default]
@@ -141,7 +147,8 @@ pub enum Instrumental {
 }
 
 /// A transition: `frac` of the line's length plus `secs`, after `delay`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default)]
 pub struct Timing {
     pub frac: f32,
     pub secs: f32,
@@ -155,7 +162,8 @@ impl Default for Timing {
 }
 
 /// A word's transient bump while it's sung (`@keyframes` on `.blyrics--word`).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default)]
 pub struct WordBounce {
     /// Peak lift in em.
     pub lift: f32,
@@ -175,7 +183,8 @@ pub struct WordBounce {
 }
 
 /// `--blyrics-letter-wave-*`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default)]
 pub struct LetterWave {
     pub on: bool,
     /// Crest and settle in em.
@@ -201,7 +210,8 @@ impl Default for LetterWave {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(default)]
 pub struct LyricStyle {
     pub agent_align: AgentAlign,
     pub weight: Weight,

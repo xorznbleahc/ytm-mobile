@@ -3,11 +3,12 @@
 use egui::{Align2, Color32, Id, Pos2, Rect, Ui, UiBuilder, Vec2, pos2, vec2};
 
 use super::parts::*;
-use super::{App, FIELD, MARGIN, TOP, vector};
+use super::{App, CARD_PX, FIELD, GAP, MARGIN, TOP, vector};
 use crate::pages::Browse;
 use crate::player::{Cmd, State};
 use crate::settings::{self, *};
 use crate::sound::eq;
+use crate::themes::{self, Look, Theme};
 
 /// Settings and its pages open over a tab as others do, under IDs that start with this.
 pub const SETTINGS: &str = "settings";
@@ -123,6 +124,7 @@ const GROUPS: [(&str, &[Category]); 4] = [
                         &[
                             Text("Aeri (ytm-rs)", "The look, the lyrics, the settings and the way to YouTube Music are its work, under GPL-3.0. So is this app."),
                             Text("Lyrics", "Unison, LRCLIB, YouTube Music and NetEase Cloud Music."),
+                            Text("Themes", "By the people named on them, shared on themes.aerimusic.app."),
                             Text("Background", "A port of Kawarp, MIT © Better Lyrics."),
                             Text("Fonts and icons", "Inter, DM Sans and Figtree (SIL OFL 1.1). Lucide (ISC)."),
                         ],
@@ -141,7 +143,7 @@ impl Row {
             Text(title, about) => (title, about),
             Self::Presets => ("Preset", ""),
             Self::Bands => ("Bands", "In dB, from bass to treble. Tap one twice to set it back to 0."),
-            Self::Looks => ("Look", "Aeri takes its colors from the cover. Classic is red on plain black."),
+            Self::Looks => ("Theme", "Aeri takes its colors from the cover, Classic is red on plain black. The others are the most used of those that Aeri's listeners share."),
             Self::AsIs { latin: false } => ("Don't translate these languages", "Where the lyrics' source says which one it is."),
             Self::AsIs { latin: true } => ("Don't romanize these languages", "Where the lyrics' source says which one it is."),
             Self::Hidden { artists: true } => ("Hidden artists", "To hide one, use Hide artist on their page, or ⋮ in Now playing. Tap one to show it again."),
@@ -179,8 +181,12 @@ impl Row {
 
 impl App {
     /// Keep the settings and have the player take them in.
-    pub(super) fn apply(&self) {
+    pub(super) fn apply(&mut self) {
         self.settings.save();
+        if self.settings.theme != self.look_of {
+            self.look = Look::of(self.settings.theme.as_deref());
+            self.look_of = self.settings.theme.clone();
+        }
         self.player.send(Cmd::Settings(Box::new(self.settings.clone())));
     }
 
@@ -188,12 +194,12 @@ impl App {
     pub(super) fn settings(&mut self, ui: &mut Ui, s: &mut State, id: &str, area: Rect) {
         let category = GROUPS.iter().flat_map(|(_, c)| *c).find(|c| id.strip_prefix(SETTINGS) == Some(c.title));
         let title = if id == LISTENED { "Songs you played" } else { category.map_or("Settings", |c| c.title) };
-        line(ui, area.left_top() + vec2(54.0, 24.0), area.width() - 70.0, title, bold(22.0), TEXT);
+        line(ui, area.left_top() + vec2(54.0, 24.0), area.width() - 70.0, title, bold(22.0), ink());
         let mut list = area.with_min_y(area.top() + TOP - 8.0);
         if id == LISTENED {
             let songs = s.history.clone();
             if songs.is_empty() {
-                self.note(ui, list, "The songs you play show here.", DIM);
+                self.note(ui, list, "The songs you play show here.", soft());
             }
             return self.scroll(ui, list, id, |app, ui| app.songs(ui, s, &songs, false));
         }
@@ -207,11 +213,11 @@ impl App {
 
         let field = Rect::from_min_size(list.min + vec2(MARGIN, 4.0), vec2(list.width() - 2.0 * MARGIN, FIELD));
         ui.painter().rect_filled(field, 21, glass(0.1));
-        ui.painter().text(field.left_center() + vec2(24.0, 0.0), Align2::CENTER_CENTER, SEARCH, icon(18.0), DIM);
-        let edit = egui::TextEdit::singleline(&mut self.wanted).id(Id::unique("settings field")).frame(egui::Frame::NONE).font(regular(17.0)).text_color(TEXT);
-        let edit = edit.hint_text(egui::RichText::new("Search settings").color(DIM)).align(Align2::LEFT_CENTER);
+        ui.painter().text(field.left_center() + vec2(24.0, 0.0), Align2::CENTER_CENTER, SEARCH, icon(18.0), soft());
+        let edit = egui::TextEdit::singleline(&mut self.wanted).id(Id::unique("settings field")).frame(egui::Frame::NONE).font(regular(17.0)).text_color(ink());
+        let edit = edit.hint_text(egui::RichText::new("Search settings").color(soft())).align(Align2::LEFT_CENTER);
         ui.put(Rect::from_min_max(field.min + vec2(44.0, 0.0), field.max - vec2(TOUCH, 0.0)), edit);
-        if !self.wanted.is_empty() && button(ui, field.right_center() - vec2(24.0, 0.0), CLOSE, 18.0, DIM, "Clear") {
+        if !self.wanted.is_empty() && button(ui, field.right_center() - vec2(24.0, 0.0), CLOSE, 18.0, soft(), "Clear") {
             self.wanted.clear();
         }
         list.min.y = field.bottom() + 4.0;
@@ -226,7 +232,7 @@ impl App {
                 app.section(ui, s, title, rows);
             }
             if found.is_empty() {
-                app.note(ui, list, &format!("No settings match “{}”.", app.wanted.trim()), DIM);
+                app.note(ui, list, &format!("No settings match “{}”.", app.wanted.trim()), soft());
             }
         });
     }
@@ -242,7 +248,7 @@ impl App {
                 if i > 0 {
                     divider(ui, row, 52.0);
                 }
-                let (clicked, color) = tap(ui, row, "category", c.title, TEXT);
+                let (clicked, color) = tap(ui, row, "category", c.title, ink());
                 let at = row.left_center() + vec2(28.0, 0.0);
                 match c.glyph {
                     Glyph::Font(g) => _ = ui.painter().text(at, Align2::CENTER_CENTER, g, icon(20.0), self.accent),
@@ -251,9 +257,9 @@ impl App {
                 line(ui, row.left_center() + vec2(52.0, 0.0), row.width() - 90.0, c.title, semibold(16.0), color);
                 if c.title == "Account" {
                     let state = if s.signed_in { "Signed in" } else { "Not signed in" };
-                    ui.painter().text(row.right_center() - vec2(36.0, 0.0), Align2::RIGHT_CENTER, state, regular(14.0), DIM);
+                    ui.painter().text(row.right_center() - vec2(36.0, 0.0), Align2::RIGHT_CENTER, state, regular(14.0), soft());
                 }
-                ui.painter().text(row.right_center() - vec2(20.0, 0.0), Align2::CENTER_CENTER, RIGHT, icon(18.0), DIM);
+                ui.painter().text(row.right_center() - vec2(20.0, 0.0), Align2::CENTER_CENTER, RIGHT, icon(18.0), soft());
                 if clicked {
                     self.opened[self.tab as usize].push(Browse::new(format!("{SETTINGS}{}", c.title)));
                 }
@@ -338,14 +344,8 @@ impl App {
                 }
             }
             Row::Looks => {
-                let rect = words(ui, title, about, 0.0);
-                let on = THEMES.iter().position(|(_, accent, backdrop)| self.settings.get(ACCENT) == *accent && self.settings.get(BACKDROP) == *backdrop);
-                let rect = under(ui, rect);
-                if let Some(i) = segments(ui, rect, title, &THEMES.map(|(name, ..)| name), on) {
-                    self.settings.set(ACCENT, THEMES[i].1);
-                    self.settings.set(BACKDROP, THEMES[i].2);
-                    self.apply();
-                }
+                words(ui, title, about, 0.0);
+                self.themes(ui, s);
             }
             Row::AsIs { latin } => {
                 words(ui, title, about, 0.0);
@@ -368,8 +368,8 @@ impl App {
             Row::Channel => self.channels(ui, s),
             Row::Listened => {
                 let rect = words(ui, title, about, 40.0);
-                ui.painter().text(rect.right_center() - vec2(20.0, 0.0), Align2::CENTER_CENTER, RIGHT, icon(18.0), DIM);
-                if tap(ui, rect, "listened", title, TEXT).0 {
+                ui.painter().text(rect.right_center() - vec2(20.0, 0.0), Align2::CENTER_CENTER, RIGHT, icon(18.0), soft());
+                if tap(ui, rect, "listened", title, ink()).0 {
                     self.opened[self.tab as usize].push(Browse::new(LISTENED));
                 }
             }
@@ -418,12 +418,87 @@ impl App {
         }
     }
 
+    /// Aeri's own two looks and the shared themes, each by its picture.
+    fn themes(&mut self, ui: &mut Ui, s: &mut State) {
+        let mut shared = match &s.themes {
+            Some(themes) => themes.to_vec(),
+            None => {
+                self.player.send(Cmd::Themes);
+                s.themes.insert(themes::kept()).to_vec()
+            }
+        };
+        // The one in use shows even once it's no longer among the most used.
+        if let Some(own) = self.settings.theme.as_ref().filter(|own| !shared.iter().any(|t| t.slug == own.slug)) {
+            shared.insert(0, own.clone());
+        }
+        let width = ui.available_width() - 2.0 * MARGIN + GAP;
+        let columns = (width / 190.0).floor().max(2.0) as usize;
+        let side = width / columns as f32 - GAP;
+        let size = vec2(side, side * 0.625);
+        let mut line = Rect::NOTHING;
+        for i in 0..THEMES.len() + shared.len() {
+            if i % columns == 0 {
+                (_, line) = ui.allocate_space(vec2(ui.available_width(), size.y + 56.0));
+            }
+            let picture = Rect::from_min_size(line.min + vec2(MARGIN + (side + GAP) * (i % columns) as f32, 0.0), size);
+            let theme = i.checked_sub(THEMES.len()).map(|i| &shared[i]);
+            let (_, accent, backdrop, _) = THEMES[i.min(THEMES.len() - 1)];
+            let on = match (theme, &self.settings.theme) {
+                (Some(t), Some(own)) => t.slug == own.slug,
+                (None, None) => self.settings.get(ACCENT) == accent && self.settings.get(BACKDROP) == backdrop,
+                _ => false,
+            };
+            if self.theme(ui, s, i, theme, picture, on) {
+                self.settings.theme = theme.cloned();
+                // It brings its own.
+                self.settings.set(ACCENT, if theme.is_some() { 0 } else { accent });
+                self.settings.set(BACKDROP, if theme.is_some() { 0 } else { backdrop });
+                self.apply();
+            }
+        }
+        if let Some(e) = s.themes_error.clone() {
+            let rect = words(ui, "", &format!("The shared themes didn't load: {e}"), 100.0);
+            if self.really(ui, rect, "themes", "Retry", false) {
+                self.player.send(Cmd::Themes);
+            }
+        } else if shared.is_empty() {
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), TOUCH + 12.0));
+            self.spinner(ui, rect.center());
+        }
+    }
+
+    /// A theme's picture, its name and its maker's; whether it was tapped.
+    fn theme(&mut self, ui: &Ui, s: &mut State, i: usize, theme: Option<&std::sync::Arc<Theme>>, picture: Rect, on: bool) -> bool {
+        let card = picture.with_max_y(picture.bottom() + 46.0);
+        if !ui.is_rect_visible(card) {
+            return false;
+        }
+        let (name, by, url, [base, accent]) = match theme {
+            Some(t) => (&*t.name, &*t.by, t.picture(), t.colors),
+            None => (THEMES[i].0, "Aeri", Some(format!("{}{}", themes::SITE, THEMES[i].3)), [BACKGROUND, RED]),
+        };
+        let (clicked, color) = tap(ui, card, ("theme", i), name, ink());
+        // Its colors, until the picture is here or when there's none.
+        ui.painter().rect_filled(picture, 10, base);
+        ui.painter().circle_filled(picture.center(), picture.height() * 0.2, accent);
+        self.cover(ui, s, url.as_deref(), CARD_PX, false, picture, 10);
+        if on {
+            ui.painter().rect_stroke(picture, 10, egui::Stroke::new(2.5, self.accent), egui::StrokeKind::Outside);
+            let at = picture.right_top() + vec2(-16.0, 16.0);
+            ui.painter().circle_filled(at, 11.0, self.accent);
+            ui.painter().text(at, Align2::CENTER_CENTER, CHECK, icon(14.0), BACKGROUND);
+        }
+        line(ui, picture.left_bottom() + vec2(0.0, 17.0), picture.width(), name, semibold(14.0), color);
+        line(ui, picture.left_bottom() + vec2(0.0, 35.0), picture.width(), by, regular(12.5), soft());
+        clicked
+    }
+
     /// A button at a row's right; whether it's to be done. With `ask`, that takes a second tap.
     fn really(&mut self, ui: &Ui, row: Rect, what: &'static str, label: &str, ask: bool) -> bool {
         let sure = self.sure == Some(what);
         let label = if sure { "Sure?" } else { label };
         let width = 82.0;
-        let clicked = pill(ui, row.right_center() - vec2(MARGIN + width, 0.0), width, None, label, if sure { self.accent } else { glass(0.12) }, TEXT).0;
+        let clicked = pill(ui, row.right_center() - vec2(MARGIN + width, 0.0), width, None, label, if sure { self.accent } else { glass(0.12) }, ink()).0;
         // Any other tap takes it back.
         if clicked || (sure && ui.input(|i| i.pointer.any_click())) {
             self.sure = (clicked && ask && !sure).then_some(what);
@@ -452,14 +527,14 @@ impl App {
         let mut tapped = None;
         for (i, option) in options.iter().enumerate() {
             let at = pos2(rect.left() + wide * (i as f32 + 0.5), rect.center().y);
-            let color = i.checked_sub(1).map_or(self.cover_accent, |i| settings::ACCENTS[i]);
+            let color = i.checked_sub(1).map_or(self.look.accent.unwrap_or(self.cover_accent), |i| settings::ACCENTS[i]);
             let (clicked, fill) = tap(ui, Rect::from_center_size(at, vec2(wide, TOUCH)), title, option, color);
             ui.painter().circle_filled(at, 14.0, fill);
             if i == 0 {
                 ui.painter().text(at, Align2::CENTER_CENTER, DISC, icon(16.0), BACKGROUND);
             }
             if self.settings.get(ACCENT) == i {
-                ui.painter().circle_stroke(at, 18.5, egui::Stroke::new(2.0, TEXT));
+                ui.painter().circle_stroke(at, 18.5, egui::Stroke::new(2.0, ink()));
             }
             if clicked {
                 tapped = Some(i);
@@ -481,7 +556,7 @@ impl App {
             (_, true, false) => "Sign out",
             (_, true, true) => "Really sign out?",
         };
-        let clicked = pill(ui, rect.left_center(), rect.width(), Some(PERSON), label, glass(0.12), TEXT).0;
+        let clicked = pill(ui, rect.left_center(), rect.width(), Some(PERSON), label, glass(0.12), ink()).0;
         if sure && ui.input(|i| i.pointer.any_click()) {
             self.sure = None;
         }
@@ -525,7 +600,7 @@ impl App {
                     let rect = words(ui, &c.name, c.handle.as_deref().unwrap_or_default(), 40.0);
                     if c.page_id == *now {
                         ui.painter().text(rect.right_center() - vec2(24.0, 0.0), Align2::CENTER_CENTER, CHECK, icon(18.0), self.accent);
-                    } else if tap(ui, rect, ("channel", &c.page_id), &c.name, TEXT).0 {
+                    } else if tap(ui, rect, ("channel", &c.page_id), &c.name, ink()).0 {
                         self.settings.channel = Some(c.page_id.clone());
                         self.apply();
                     }
@@ -558,7 +633,7 @@ fn toggle(list: &mut Vec<String>, item: String) {
 
 fn small_heading(ui: &mut Ui, title: &str) {
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 42.0));
-    line(ui, rect.left_bottom() + vec2(MARGIN + 6.0, -14.0), rect.width() - 2.0 * MARGIN, title, semibold(13.5), DIM);
+    line(ui, rect.left_bottom() + vec2(MARGIN + 6.0, -14.0), rect.width() - 2.0 * MARGIN, title, semibold(13.5), soft());
 }
 
 /// A thin line along the top of `row`, from `left` in.
@@ -569,14 +644,14 @@ fn divider(ui: &Ui, row: Rect, left: f32) {
 /// A row's title and what's under it, with `right` left free at its right; the whole row.
 fn words(ui: &mut Ui, title: &str, about: &str, right: f32) -> Rect {
     let width = ui.available_width() - 2.0 * MARGIN - right;
-    let title = Some(title).filter(|t| !t.is_empty()).map(|t| wrapped(ui, width, 2, t, semibold(15.5), TEXT));
-    let about = Some(about).filter(|a| !a.is_empty()).map(|a| wrapped(ui, width, 8, a, regular(13.0), DIM));
+    let title = Some(title).filter(|t| !t.is_empty()).map(|t| wrapped(ui, width, 2, t, semibold(15.5), ink()));
+    let about = Some(about).filter(|a| !a.is_empty()).map(|a| wrapped(ui, width, 8, a, regular(13.0), soft()));
     let high = |g: &Option<std::sync::Arc<egui::Galley>>| g.as_ref().map_or(0.0, |g| g.size().y);
     let gap = if title.is_some() && about.is_some() { 3.0 } else { 0.0 };
     let text = high(&title) + gap + high(&about);
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), (text + 24.0).max(if right > 0.0 { 54.0 } else { 0.0 })));
     let mut at = pos2(rect.left() + MARGIN, rect.center().y - text / 2.0);
-    for (galley, color) in [(title, TEXT), (about, DIM)] {
+    for (galley, color) in [(title, ink()), (about, soft())] {
         if let Some(g) = galley {
             let next = at + vec2(0.0, g.size().y + gap);
             ui.painter().galley(at, g, color);
@@ -596,12 +671,12 @@ fn under(ui: &mut Ui, row: Rect) -> Rect {
 fn step(ui: &Ui, at: Pos2, title: &str, options: &[&str], chosen: usize) -> Option<usize> {
     let rect = Rect::from_min_size(at - vec2(136.0, 20.0), vec2(136.0, 40.0));
     ui.painter().rect_filled(rect, 20, glass(0.09));
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, options[chosen], semibold(15.0), TEXT);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, options[chosen], semibold(15.0), ink());
     let mut tapped = None;
     for (more, x) in [(false, rect.left() + 22.0), (true, rect.right() - 22.0)] {
         let to = if more { Some(chosen + 1).filter(|i| *i < options.len()) } else { chosen.checked_sub(1) };
         let label = format!("{title}: {}", if more { "more" } else { "less" });
-        let color = if to.is_some() { TEXT } else { DIM.gamma_multiply(0.4) };
+        let color = if to.is_some() { ink() } else { soft().gamma_multiply(0.4) };
         let (clicked, color) = tap(ui, Rect::from_center_size(pos2(x, rect.center().y), Vec2::splat(TOUCH)), "step", &label, color);
         let stroke = egui::Stroke::new(2.0, color);
         ui.painter().hline(x - 6.0..=x + 6.0, rect.center().y, stroke);
@@ -642,8 +717,8 @@ fn bands(ui: &mut Ui, gains: &mut eq::Gains, accent: Color32) -> bool {
         ui.painter().rect_filled(bar(y(0.0), y(*gain)), 2, accent);
         ui.painter().circle_filled(pos2(track.center().x, y(*gain)), if r.dragged() { 11.0 } else { 9.0 }, Color32::WHITE);
         let label = if *gain == 0.0 { "0".into() } else { format!("{gain:+}") };
-        ui.painter().text(pos2(track.center().x, column.top() + 8.0), Align2::CENTER_CENTER, label, regular(11.5), if *gain == 0.0 { DIM } else { TEXT });
-        ui.painter().text(pos2(track.center().x, column.bottom() - 8.0), Align2::CENTER_CENTER, name, regular(11.5), DIM);
+        ui.painter().text(pos2(track.center().x, column.top() + 8.0), Align2::CENTER_CENTER, label, regular(11.5), if *gain == 0.0 { soft() } else { ink() });
+        ui.painter().text(pos2(track.center().x, column.bottom() - 8.0), Align2::CENTER_CENTER, name, regular(11.5), soft());
     }
     moved
 }
@@ -656,14 +731,14 @@ fn flow(ui: &mut Ui, title: &str, options: &[&str], on: impl Fn(usize) -> bool) 
     let (start, width) = (ui.cursor().min + vec2(MARGIN, -4.0), ui.available_width() - 2.0 * MARGIN);
     let (mut at, mut tapped) = (Vec2::ZERO, None);
     for (i, option) in options.iter().enumerate() {
-        let color = if on(i) { BACKGROUND } else { TEXT };
+        let color = if on(i) { BACKGROUND } else { ink() };
         let label = wrapped(ui, width - 26.0, 1, option, semibold(13.5), color);
         let size = vec2(label.size().x + 26.0, 34.0);
         if at.x > 0.0 && at.x + size.x > width {
             at = vec2(0.0, at.y + 42.0);
         }
         let rect = Rect::from_min_size(start + at, size);
-        let (clicked, fill) = tap(ui, rect.expand(4.0), (title, i), option, if on(i) { TEXT } else { glass(0.09) });
+        let (clicked, fill) = tap(ui, rect.expand(4.0), (title, i), option, if on(i) { ink() } else { glass(0.09) });
         ui.painter().rect_filled(rect, 10, fill);
         ui.painter().galley(rect.center() - label.size() / 2.0, label, color);
         at.x += size.x + 8.0;

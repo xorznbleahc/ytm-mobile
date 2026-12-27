@@ -17,7 +17,7 @@ const UNISON_API: &str = "https://unison.betterlyrics.org/lyrics";
 const LRCLIB_SEARCH: &str = "https://lrclib.net/api/search";
 const NETEASE: &str = "https://music.163.com";
 /// LRCLIB asks apps to say who they are.
-const USER_AGENT: &str = concat!("YTM Mobile/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("YTM Mobile/", env!("CARGO_PKG_VERSION"));
 
 /// One source of lyrics, the finest timed first: the first a song has is shown.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

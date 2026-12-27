@@ -2,11 +2,13 @@
 //! their words and their categories are Aeri's (ytm-rs, GPL-3.0), as far as a phone has them.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use egui::Color32;
 use serde_json::{Value, json};
 
 use crate::sound::eq;
+use crate::themes::Theme;
 use crate::yt::Track;
 
 /// How a setting is changed.
@@ -99,7 +101,7 @@ settings! {
     SEARCH_NO_VIDEOS = "hide_search_videos", "Hide videos in search", "Only songs, albums, artists and playlists in search results.", Switch, ONOFF, 0;
     HOME_VIDEOS = "home_videos", "Show music videos on Home", "Include music video shelves and videos in your Home feed instead of hiding them.", Switch, ONOFF, 0;
 
-    ACCENT = "accent", "Accent color", "", Colors, &["From the cover", "Red", "Orange", "Green", "Blue", "Purple", "Pink"], 0;
+    ACCENT = "accent", "Accent color", "", Colors, &["The theme's own", "Red", "Orange", "Green", "Blue", "Purple", "Pink"], 0;
 
     FONT = "font", "Font", "", Pick, &["Inter", "Figtree", "DM Sans"], 0;
     BACKDROP = "background", "Background", "", Pick, &["Moving", "Still", "Plain"], 0;
@@ -149,7 +151,7 @@ const COUNTRY_NAMES: [&str; 21] = ["Automatic", "United States", "Philippines", 
 /// Those after "Automatic".
 const COUNTRIES: [&str; 20] = ["US", "PH", "GB", "CA", "AU", "IN", "ID", "MY", "SG", "TH", "VN", "JP", "KR", "TW", "DE", "FR", "ES", "IT", "BR", "MX"];
 
-/// The accents after "From the cover", light enough to read on the dark screens.
+/// The accents after "The theme's own", light enough to read on the dark screens.
 pub const ACCENTS: [Color32; 6] = [
     Color32::from_rgb(255, 48, 72),
     Color32::from_rgb(255, 149, 64),
@@ -159,8 +161,8 @@ pub const ACCENTS: [Color32; 6] = [
     Color32::from_rgb(255, 128, 184),
 ];
 
-/// Aeri's own two looks: a name, its accent and its background.
-pub const THEMES: [(&str, usize, usize); 2] = [("Aeri", 0, 0), ("Classic", 1, 2)];
+/// Aeri's own two looks: a name, its accent, its background and its picture on the themes' site.
+pub const THEMES: [(&str, usize, usize, &str); 2] = [("Aeri", 0, 0, "/media/a24fe5d60277aafd841ffd5dd8190483.webp"), ("Classic", 1, 2, "/media/79cbb60a3ee10c66f8819f59c3d601fb.webp")];
 
 /// The option chosen for each of `ALL`, by its place, and the lists kept with them.
 #[derive(Clone, Debug, PartialEq)]
@@ -177,6 +179,8 @@ pub struct Settings {
     /// The channel picked in place of the sign-in's own: its page ID, or none for the
     /// Google account's.
     pub channel: Option<Option<String>>,
+    /// A shared theme, whole, so it's there without the site; none for Aeri's own looks.
+    pub theme: Option<Arc<Theme>>,
 }
 
 impl Settings {
@@ -203,6 +207,7 @@ impl Settings {
             no_latin: codes("lyrics_no_latin"),
             no_translation: codes("lyrics_no_translation"),
             channel: saved["channel"].as_str().map(|id| Some(id.to_owned()).filter(|id| !id.is_empty())),
+            theme: Theme::read(&saved["theme"]).map(Arc::new),
         }
     }
 
@@ -217,6 +222,9 @@ impl Settings {
         v.insert("eq_bands".into(), json!(self.bands));
         if let Some(channel) = &self.channel {
             v.insert("channel".into(), json!(channel.as_deref().unwrap_or_default()));
+        }
+        if let Some(theme) = &self.theme {
+            v.insert("theme".into(), theme.written());
         }
         v.into()
     }
@@ -253,6 +261,7 @@ impl Settings {
     pub fn reset(&mut self) {
         self.chosen = Self::read(&Value::Null).chosen;
         self.bands = Default::default();
+        self.theme = None;
         self.no_latin.clear();
         self.no_translation.clear();
     }
@@ -331,6 +340,8 @@ mod tests {
         s.no_latin.push("ja".into());
         s.bands[1] = -4.5;
         s.channel = Some(None);
+        s.theme = Theme::read(&json!({ "slug": "nord", "name": "Nord", "body": { "accent": "#8fbcbb" } })).map(Arc::new);
+        assert!(s.theme.is_some());
         let mut file = s.written();
         assert_eq!(Settings::read(&file), s);
         file["font"] = json!("Gone");

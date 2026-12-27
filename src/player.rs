@@ -16,6 +16,7 @@ use crate::translate::Extras;
 use crate::pages::{self, Browse, Channel, Found, Page, Rating};
 use crate::settings::{self, Settings};
 use crate::sound::{self, Snapshot, Sound};
+use crate::themes::{self, Theme};
 use crate::versions::{Film, Version};
 use crate::yt::{Api, Source, Track, sized};
 
@@ -54,6 +55,9 @@ pub enum Cmd {
     /// List the account's channels.
     Channels,
     Listed(Result<(Vec<Channel>, Option<String>), String>),
+    /// List the shared themes.
+    Themes,
+    Themed(Result<Arc<[Arc<Theme>]>, String>),
     /// Songs like this one, for after the queue's end; or to mix into it.
     Follow(String, Result<Vec<Track>, String>),
     Mixed(String, Result<Vec<Track>, String>),
@@ -184,6 +188,10 @@ pub struct State {
     /// until they're here.
     #[allow(clippy::type_complexity)]
     pub channels: Option<Option<Result<(Vec<Channel>, Option<String>), String>>>,
+    /// The shared themes: `None` until asked for, then last time's until the site answers;
+    /// and why it didn't.
+    pub themes: Option<Arc<[Arc<Theme>]>>,
+    pub themes_error: Option<String>,
     /// The songs listened to, the last one first.
     pub history: Vec<Track>,
     /// Which of the queue have started playing.
@@ -713,6 +721,24 @@ impl Engine {
                 });
             }
             Cmd::Listed(channels) => self.state.lock().unwrap().channels = Some(Some(channels)),
+            Cmd::Themes => {
+                let mut s = self.state.lock().unwrap();
+                s.themes_error = None;
+                // Pictures that didn't load are tried again as well.
+                s.covers.retain(|url, image| image.is_some() || !url.starts_with(themes::SITE));
+                drop(s);
+                let (api, tx) = (self.api.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    let _ = tx.send(Cmd::Themed(api.themes().await.map_err(|e| message(&e))));
+                });
+            }
+            Cmd::Themed(themes) => {
+                let mut s = self.state.lock().unwrap();
+                match themes {
+                    Ok(themes) => s.themes = Some(themes),
+                    Err(e) => s.themes_error = Some(e),
+                }
+            }
             Cmd::Follow(id, songs) => {
                 let mut s = self.state.lock().unwrap();
                 match songs {
@@ -1381,7 +1407,7 @@ impl Engine {
         tokio::spawn(async move {
             let image = async {
                 let bytes = api.image(&url).await?;
-                let rgb = image::load_from_memory(&bytes)?.to_rgb8();
+                let rgb = if url.starts_with(themes::SITE) { themes::picture(&bytes)? } else { image::load_from_memory(&bytes)?.to_rgb8() };
                 let size = [rgb.width() as usize, rgb.height() as usize];
                 anyhow::Ok(Fetched { image: egui::ColorImage::from_rgb(size, rgb.as_raw()), bytes, art: playing.then(|| art::process(&rgb)) })
             };

@@ -22,7 +22,7 @@ const VIVID_SHARE: f32 = 0.015;
 /// comes from the strongest.
 const HUE_BINS: usize = 12;
 /// The least luma a lifted accent has: about 3:1 on the dark UI, even for pure blue.
-const ACCENT_LUMA: f32 = 90.0;
+pub const ACCENT_LUMA: f32 = 90.0;
 /// Below this much colour a cover counts as greyscale: neutral accent, no tint.
 const GREYSCALE: f32 = 0.05;
 
@@ -90,7 +90,7 @@ fn backdrop(mut px: Vec<[f32; 3]>, look: &Look) -> Art {
         px = box_blur(&px, SIZE as usize, 6);
     }
     let rgba = px.iter().flat_map(|p| [linear_to_srgb(p[0]), linear_to_srgb(p[1]), linear_to_srgb(p[2]), 255]).collect();
-    Art { rgba, accent: readable(look.accent), brightness }
+    Art { rgba, accent: readable(look.accent, ACCENT_LUMA), brightness }
 }
 
 fn srgb_to_linear(v: f32) -> f32 {
@@ -281,14 +281,18 @@ fn lift(c: [f32; 3], gain_cap: f32) -> Color32 {
     Color32::from_rgb((c[0] * k).min(255.0) as u8, (c[1] * k).min(255.0) as u8, (c[2] * k).min(255.0) as u8)
 }
 
+/// How bright a colour is to the eye, 0 to 255.
+pub fn luma(c: Color32) -> f32 {
+    0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b())
+}
+
 /// The accent as the UI shows it. A colour bright in one channel can still be dark to
 /// the eye (pure blue is under 2:1 on the dark UI): it's washed toward white until it
-/// reaches [`ACCENT_LUMA`]. Only the UI's copy: the backdrop tint aims at the colour itself.
-fn readable(c: Color32) -> Color32 {
-    let c = [c.r(), c.g(), c.b()].map(f32::from);
-    let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-    let t = ((ACCENT_LUMA - l) / (255.0 - l)).clamp(0.0, 1.0);
-    let c = c.map(|v| (v + (255.0 - v) * t) as u8);
+/// reaches `least`, [`ACCENT_LUMA`] for accents. Only the UI's copy: the backdrop tint aims at the colour itself.
+pub fn readable(c: Color32, least: f32) -> Color32 {
+    let l = luma(c);
+    let t = ((least - l) / (255.0 - l).max(1.0)).clamp(0.0, 1.0);
+    let c = [c.r(), c.g(), c.b()].map(f32::from).map(|v| (v + (255.0 - v) * t) as u8);
     Color32::from_rgb(c[0], c[1], c[2])
 }
 

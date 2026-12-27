@@ -4,7 +4,7 @@
 //! https://github.com/grapedjuice/ytm-rs. Its notes on YouTube's behavior still apply:
 //! the visionOS client gets plain URLs that need no signature or PO token.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -14,6 +14,7 @@ use crate::account::{self, Session};
 use crate::lyrics::{self, Lyrics};
 use crate::pages::{self, Browse, Channel, Found, Items, LIBRARY, Page, Rating, Shelf, Target};
 use crate::settings::{RESTRICTED, SEARCH_NO_VIDEOS, Settings};
+use crate::themes::Theme;
 use crate::translate::{self, Extras};
 use crate::versions::{self, Film, Version};
 use crate::{jsc, login, tv};
@@ -498,6 +499,10 @@ impl Api {
         let film = height.and_then(|height| versions::file_film(arr(&streams["adaptiveFormats"]), height)).and_then(|f| f["url"].as_str()).map(|url| Film { url: url.to_owned(), agent: Some(UA) });
         let url = format["url"].as_str().context("YouTube gave no audio for this song")?.to_owned();
         Ok(Source { url, loudness: loudness(&answer, format), film, ..Default::default() })
+    }
+
+    pub async fn themes(&self) -> anyhow::Result<Arc<[Arc<Theme>]>> {
+        crate::themes::fetch(&self.http).await
     }
 
     pub async fn image(&self, url: &str) -> anyhow::Result<Vec<u8>> {

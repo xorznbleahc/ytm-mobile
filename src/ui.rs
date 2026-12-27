@@ -7,7 +7,7 @@ mod karaoke;
 mod options;
 mod parts;
 #[allow(dead_code)]
-mod style;
+pub mod style;
 mod vector;
 
 use std::collections::HashMap;
@@ -23,9 +23,10 @@ use crate::pages::{Browse, Card, Chip, EXPLORE, HOME, Items, Kind, LIBRARY, Link
 use crate::player::{Cmd, Player, Repeat, State, THUMB_PX};
 use crate::settings::{self, Settings, BACKDROP, BRIGHTNESS, DIM_BRIGHT, DISLIKE, DRIFT, EXTRA_SIZE, FONT, GLOW, HIDE_COVERS, HIGHLIGHT, LATIN, LYRICS_FONT, SIZE, SPEED, START, TIME_LEFT, TRANSLATION, WAVE, WEIGHT};
 use crate::shader::{Background, Params};
+use crate::themes::{Look, Mode, Shape, Theme};
 use crate::translate::Extras;
 use crate::yt::{Track, sized};
-pub use parts::RED;
+pub use parts::{BACKGROUND, DIM, RED, TEXT};
 use parts::*;
 
 const MARGIN: f32 = 16.0;
@@ -89,6 +90,11 @@ pub struct App {
     since: f64,
     brightness: [f32; 2],
     settings: Settings,
+    /// The theme chosen, as it's drawn.
+    look: Look,
+    look_of: Option<Arc<Theme>>,
+    /// How far a cover shown as a record has turned (rad).
+    turned: f64,
     /// The cover's accent, and the one in use.
     cover_accent: Color32,
     accent: Color32,
@@ -155,6 +161,9 @@ impl App {
             shown: String::new(),
             since: f64::MIN,
             brightness: [0.0; 2],
+            look: Look::of(settings.theme.as_deref()),
+            look_of: settings.theme.clone(),
+            turned: 0.0,
             settings,
             cover_accent: RED,
             accent: RED,
@@ -211,18 +220,48 @@ impl App {
         if !ui.is_rect_visible(rect) {
             return;
         }
-        let url = url.filter(|_| !self.settings.on(HIDE_COVERS));
-        let large = url.and_then(|u| self.texture(ui.ctx(), s, &sized(u, px)));
-        let t = large.or_else(|| url.filter(|_| small).and_then(|u| self.texture(ui.ctx(), s, &sized(u, THUMB_PX))));
-        let Some(t) = t else {
+        let Some((t, uv)) = self.cropped(ui, s, url, px, small, rect.aspect_ratio()) else {
             ui.painter().rect_filled(rect, radius, glass(0.08));
             return;
         };
-        let [w, h] = t.size().map(|n| n as f32);
-        let wider = (w / h) / rect.aspect_ratio();
-        let (x, y) = ((1.0 - 1.0 / wider).max(0.0) / 2.0, (1.0 - wider).max(0.0) / 2.0);
-        let uv = Rect::from_min_max(pos2(x, y), pos2(1.0 - x, 1.0 - y));
         ui.painter().add(egui::epaint::RectShape::filled(rect, CornerRadius::same(radius), Color32::WHITE).with_texture(t.id(), uv));
+    }
+
+    /// A cover's texture, and the middle of it that's `aspect` times as wide as it's high.
+    fn cropped(&mut self, ui: &Ui, s: &mut State, url: Option<&str>, px: u32, small: bool, aspect: f32) -> Option<(TextureHandle, Rect)> {
+        let url = url.filter(|_| !self.settings.on(HIDE_COVERS));
+        let large = url.and_then(|u| self.texture(ui.ctx(), s, &sized(u, px)));
+        let t = large.or_else(|| url.filter(|_| small).and_then(|u| self.texture(ui.ctx(), s, &sized(u, THUMB_PX))))?;
+        let [w, h] = t.size().map(|n| n as f32);
+        let wider = (w / h) / aspect;
+        let (x, y) = ((1.0 - 1.0 / wider).max(0.0) / 2.0, (1.0 - wider).max(0.0) / 2.0);
+        Some((t, Rect::from_min_max(pos2(x, y), pos2(1.0 - x, 1.0 - y))))
+    }
+
+    /// Now playing's cover, in the theme's shape.
+    fn front(&mut self, ui: &Ui, s: &mut State, track: &Track, rect: Rect) {
+        let (px, url) = (crate::player::COVER_PX, track.cover.as_deref());
+        let radius = self.look.rounded(rect.width());
+        shadow(ui, rect, radius);
+        if self.look.shape != Shape::Record {
+            return self.cover(ui, s, url, px, true, rect, radius);
+        }
+        let (at, r) = (rect.center(), rect.width() / 2.0);
+        match self.cropped(ui, s, url, px, true, 1.0) {
+            Some((t, uv)) => disc(ui, &t, uv, at, r, self.turned as f32),
+            None => _ = ui.painter().circle_filled(at, r, glass(0.08)),
+        }
+        if self.look.grooves {
+            for i in 1..6 {
+                ui.painter().circle_stroke(at, r * (0.42 + i as f32 * 0.1), egui::Stroke::new(1.0, shade(0.18)));
+            }
+            ui.painter().circle_filled(at, r * 0.18, shade(0.35));
+            ui.painter().circle_filled(at, r * 0.044, BACKGROUND);
+        }
+        if s.playing {
+            // It's seen to step at the background's pace.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        }
     }
 
     // ---------------------------------------------------------------- background
@@ -241,12 +280,16 @@ impl App {
             self.cover_accent = RED;
             self.shown.clear();
         }
-        self.accent = self.settings.accent().unwrap_or(self.cover_accent);
+        self.accent = self.settings.accent().or(self.look.accent).unwrap_or(self.cover_accent);
+        write_in(self.look.text);
         if self.heard.0 != s.position {
             self.heard = (s.position, now);
         }
         if s.playing && self.settings.get(BACKDROP) == 0 {
-            self.drift += f64::from(dt) * settings::DRIFTS[self.settings.get(DRIFT)];
+            self.drift += f64::from(dt) * settings::DRIFTS[self.settings.get(DRIFT)] * self.look.speed;
+        }
+        if s.playing {
+            self.turned = (self.turned + f64::from(dt) * std::f64::consts::TAU / self.look.turn) % std::f64::consts::TAU;
         }
         if s.playing || self.fade(now) < 1.0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
@@ -257,21 +300,35 @@ impl App {
         ((now - self.since) / FADE).clamp(0.0, 1.0) as f32
     }
 
-    /// The background over `clip`, livelier and brighter behind Now Playing. The numbers
-    /// are Aeri's.
-    fn backdrop(&self, ui: &Ui, screen: Rect, clip: Rect, now_playing: bool) {
+    /// The background over `clip`: the pages', or the one behind Now Playing and its song.
+    fn backdrop(&mut self, ui: &mut Ui, s: &mut State, screen: Rect, clip: Rect, playing: Option<&Track>) {
         let painter = ui.painter().with_clip_rect(clip);
-        painter.rect_filled(screen, 0, BACKGROUND);
-        if self.settings.get(BACKDROP) == 2 || self.settings.on(HIDE_COVERS) {
-            return gradient(&painter, screen, self.accent.gamma_multiply(if now_playing { 0.28 } else { 0.14 }), Color32::TRANSPARENT);
+        painter.rect_filled(screen, 0, self.look.base);
+        let scene = if playing.is_some() { self.look.playing } else { self.look.page };
+        let plain = self.settings.get(BACKDROP) == 2 || self.settings.on(HIDE_COVERS);
+        if scene.mode == Mode::Solid {
+            return;
         }
-        let Some(b) = &self.background else { return };
-        let level = if now_playing { 0.6 } else { 0.5 } * [0.6, 1.0, 1.4][self.settings.get(BRIGHTNESS)];
-        let [dim_prev, dim] = self.brightness.map(|b| level * if self.settings.on(DIM_BRIGHT) { art::readable_dim(b * level * 0.665) } else { 1.0 });
-        let (intensity, saturation, scale) = if now_playing { (1.0, 1.5, 1.2) } else { (0.9, 1.35, 1.12) };
-        let blend = self.fade(ui.input(|i| i.time));
-        b.paint(&painter, screen, Params { time: self.drift as f32, blend, intensity, saturation, dim, dim_prev, scale, contrast: 1.0, dither: 0.006, rotate: 0.0, alpha: 1.0 });
-        gradient(&painter, screen, shade(0.12), shade(0.55));
+        if plain || scene.mode == Mode::Accent {
+            return gradient(&painter, screen, self.accent.gamma_multiply(if playing.is_some() { 0.28 } else { 0.14 }), Color32::TRANSPARENT);
+        }
+        let level = (scene.dim * [0.6, 1.0, 1.4][self.settings.get(BRIGHTNESS)]).min(1.0);
+        // How much of it the shades leave.
+        let left = 1.0 - (scene.shades[0] + scene.shades[1]) / 2.0;
+        let [dim_prev, dim] = self.brightness.map(|b| level * if self.settings.on(DIM_BRIGHT) { art::readable_dim(b * level * left) } else { 1.0 });
+        if let Some(track) = playing.filter(|_| scene.mode == Mode::Cover) {
+            let mut whole = ui.new_child(UiBuilder::new().max_rect(screen).id_salt("whole cover"));
+            whole.set_clip_rect(clip);
+            self.cover(&whole, s, track.cover.as_deref(), BANNER_PX, true, screen, 0);
+            painter.rect_filled(screen, 0, shade(1.0 - dim));
+        } else if let Some(b) = &self.background {
+            let blend = self.fade(ui.input(|i| i.time));
+            let intensity = if scene.mode == Mode::Still { 0.0 } else { scene.intensity };
+            b.paint(&painter, screen, Params { time: self.drift as f32, blend, intensity, saturation: scene.saturation, dim, dim_prev, scale: scene.scale, contrast: scene.contrast, dither: 0.006, rotate: 0.0, alpha: 1.0 });
+        } else {
+            return;
+        }
+        gradient(&painter, screen, shade(scene.shades[0]), shade(scene.shades[1]));
     }
 
     // ---------------------------------------------------------------- songs and shelves
@@ -290,31 +347,31 @@ impl App {
         let bars = Rect::from_center_size(cover.center(), vec2(17.0, 14.0));
         match number {
             Some(_) if current => equalizer(ui, bars, s.playing, self.accent),
-            Some(n) => _ = ui.painter().text(cover.center(), Align2::CENTER_CENTER, n, regular(15.0), DIM),
+            Some(n) => _ = ui.painter().text(cover.center(), Align2::CENTER_CENTER, n, regular(15.0), soft()),
             None => {
-                self.cover(ui, s, t.cover.as_deref(), THUMB_PX, false, cover, 5);
+                self.cover(ui, s, t.cover.as_deref(), THUMB_PX, false, cover, self.look.thumb);
                 if current {
-                    ui.painter().rect_filled(cover, 5, shade(0.5));
+                    ui.painter().rect_filled(cover, self.look.thumb, shade(0.5));
                     equalizer(ui, bars, s.playing, Color32::WHITE);
                 }
             }
         }
         let mut right = rect.right() - MARGIN;
         if let Some(d) = t.duration.filter(|_| time) {
-            right = ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, clock(d.into()), regular(13.0), DIM).left() - 12.0;
+            right = ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, clock(d.into()), regular(13.0), soft()).left() - 12.0;
         }
         let x = cover.right() + 12.0;
-        line(ui, pos2(x, rect.center().y - 10.0), right - x, &t.title, semibold(15.0), if current { self.accent } else { TEXT });
+        line(ui, pos2(x, rect.center().y - 10.0), right - x, &t.title, semibold(15.0), if current { self.accent } else { ink() });
         let mut under = x;
         if t.explicit {
             let badge = Rect::from_center_size(pos2(x + 6.5, rect.center().y + 10.0), Vec2::splat(13.0));
-            ui.painter().rect_filled(badge, 3, DIM);
+            ui.painter().rect_filled(badge, 3, soft());
             ui.painter().text(badge.center(), Align2::CENTER_CENTER, "E", bold(9.0), BACKGROUND);
             under += 18.0;
         }
         let about = [Some(&t.artists).filter(|a| !a.is_empty()), t.plays.as_ref().filter(|_| !time)];
         let about = about.into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join(" • ");
-        line(ui, pos2(under, rect.center().y + 10.0), right - under, &about, regular(13.0), DIM);
+        line(ui, pos2(under, rect.center().y + 10.0), right - under, &about, regular(13.0), soft());
         row.clicked()
     }
 
@@ -334,9 +391,9 @@ impl App {
         let (_, rect) = ui.allocate_space(vec2(ui.available_width(), HEADING + if strap.is_some() { 14.0 } else { 0.0 }));
         let (at, width) = (rect.left_bottom() + vec2(MARGIN, -23.0), rect.width() - 2.0 * MARGIN);
         if let Some(strap) = strap {
-            line(ui, at - vec2(0.0, 23.0), width, &strap.to_uppercase(), semibold(12.0), DIM);
+            line(ui, at - vec2(0.0, 23.0), width, &strap.to_uppercase(), semibold(12.0), soft());
         }
-        line(ui, at, width, title, bold(22.0), TEXT);
+        line(ui, at, width, title, bold(22.0), ink());
         rect
     }
 
@@ -409,13 +466,13 @@ impl App {
                     match &*link.page.id {
                         crate::pages::CHARTS => {
                             for (x, high) in [(-7.0, 8.0), (0.0, 18.0), (7.0, 13.0)] {
-                                ui.painter().rect_filled(Rect::from_min_max(at + vec2(x - 1.5, 9.0 - high), at + vec2(x + 1.5, 9.0)), 1.5, TEXT);
+                                ui.painter().rect_filled(Rect::from_min_max(at + vec2(x - 1.5, 9.0 - high), at + vec2(x + 1.5, 9.0)), 1.5, ink());
                             }
                         }
-                        id => _ = ui.painter().text(at, Align2::CENTER_CENTER, if id.contains("moods") { SPARKLES } else { DISC }, icon(20.0), TEXT),
+                        id => _ = ui.painter().text(at, Align2::CENTER_CENTER, if id.contains("moods") { SPARKLES } else { DISC }, icon(20.0), ink()),
                     }
-                    let label = wrapped(ui, width - 8.0, 1, &link.title, semibold(13.0), TEXT);
-                    ui.painter().galley(pos2(rect.center().x - label.size().x / 2.0, rect.top() + 48.0), label, TEXT);
+                    let label = wrapped(ui, width - 8.0, 1, &link.title, semibold(13.0), ink());
+                    ui.painter().galley(pos2(rect.center().x - label.size().x / 2.0, rect.top() + 48.0), label, ink());
                 } else {
                     if let Some([r, g, b]) = link.color {
                         let left = CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 };
@@ -440,17 +497,17 @@ impl App {
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &c.title));
         let picture = Rect::from_min_size(at, Vec2::splat(side));
         let picture = if r.is_pointer_button_down_on() { picture.shrink(3.0) } else { picture };
-        let radius = if c.round { (side / 2.0) as u8 } else { 8 };
+        let radius = if c.round { (side / 2.0) as u8 } else { self.look.card };
         self.cover(ui, s, c.cover.as_deref(), CARD_PX, false, picture, radius);
         if matches!(&c.target, Target::Song(t) if self.now.as_ref() == Some(&t.id)) {
             ui.painter().rect_filled(picture, radius, shade(0.45));
             equalizer(ui, Rect::from_center_size(picture.center(), vec2(30.0, 26.0)), s.playing, Color32::WHITE);
         }
-        let title = wrapped(ui, side, 2, &c.title, semibold(14.0), TEXT);
+        let title = wrapped(ui, side, 2, &c.title, semibold(14.0), ink());
         let y = at.y + side + 8.0;
         let under = y + title.size().y + 10.0;
-        ui.painter().galley(pos2(at.x, y), title, TEXT);
-        line(ui, pos2(at.x, under), side, &c.subtitle, regular(13.0), DIM);
+        ui.painter().galley(pos2(at.x, y), title, ink());
+        line(ui, pos2(at.x, under), side, &c.subtitle, regular(13.0), soft());
         if r.clicked() {
             self.go(&c.target);
         }
@@ -483,9 +540,9 @@ impl App {
         for (chip, label) in chips.iter().zip(labels) {
             let chip_rect = Rect::from_min_size(pos2(x, rect.top() + 8.0), vec2(label.size().x + 28.0, 34.0));
             x = chip_rect.right() + 8.0;
-            let (fill, color) = if chip.selected { (TEXT, BACKGROUND) } else { (glass(0.09), TEXT) };
+            let (fill, color) = if chip.selected { (ink(), BACKGROUND) } else { (glass(0.09), ink()) };
             let (clicked, fill) = tap(ui, chip_rect.expand2(vec2(0.0, 5.0)), "chip", &chip.title, fill);
-            ui.painter().rect_filled(chip_rect, 10, fill);
+            ui.painter().rect_filled(chip_rect, self.look.chip, fill);
             ui.painter().galley(chip_rect.center() - label.size() / 2.0, label, color);
             if clicked {
                 tapped = Some(chip.page.clone());
@@ -530,7 +587,7 @@ impl App {
             Some(None) => return self.spinner(ui, area.center_top() + vec2(0.0, 120.0)),
             Some(Some(Err(e))) => {
                 let under = self.note(ui, area, e, ERROR);
-                if pill(ui, pos2(area.center().x - 60.0, under.bottom() + 40.0), 120.0, None, "Try again", glass(0.12), TEXT).0 {
+                if pill(ui, pos2(area.center().x - 60.0, under.bottom() + 40.0), 120.0, None, "Try again", glass(0.12), ink()).0 {
                     self.player.send(Cmd::Open(browse.clone()));
                 }
                 return;
@@ -544,7 +601,7 @@ impl App {
                 app.home = home;
             }
             if page.tracks.is_empty() && page.shelves.is_empty() && page.more.is_none() {
-                app.note(ui, area, "Nothing here yet.", DIM);
+                app.note(ui, area, "Nothing here yet.", soft());
             }
             if page.kind == Kind::Artist && !page.tracks.is_empty() {
                 Self::heading(ui, None, "Top songs");
@@ -574,34 +631,34 @@ impl App {
         if page.kind == Kind::Titled {
             // Beside the back button.
             let (_, rect) = ui.allocate_space(vec2(width, TOP - 8.0));
-            return line(ui, rect.left_center() + vec2(54.0, 0.0), width - 54.0 - MARGIN, &page.title, bold(22.0), TEXT);
+            return line(ui, rect.left_center() + vec2(54.0, 0.0), width - 54.0 - MARGIN, &page.title, bold(22.0), ink());
         }
-        let mut hide = (false, DIM);
+        let mut hide = (false, soft());
         let mut y = if page.kind == Kind::Artist {
             let banner = Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(width, (width * 0.62).min(high * 0.62)));
             self.cover(ui, s, page.cover.as_deref(), BANNER_PX, true, banner, 0);
-            let name = wrapped(ui, width - 2.0 * MARGIN, 2, &page.title, bold(32.0), TEXT);
+            let name = wrapped(ui, width - 2.0 * MARGIN, 2, &page.title, bold(32.0), ink());
             gradient(ui.painter(), banner.with_min_y(banner.center().y), Color32::TRANSPARENT, shade(0.65));
-            ui.painter().galley(banner.left_bottom() + vec2(MARGIN, -12.0 - name.size().y), name, TEXT);
-            line(ui, pos2(ui.max_rect().left() + MARGIN, banner.bottom() + 20.0), width - 2.0 * MARGIN - 90.0, &page.subtitle, regular(14.0), DIM);
-            hide = tap(ui, Rect::from_min_max(pos2(banner.right() - 120.0, banner.bottom()), banner.right_bottom() + vec2(0.0, 40.0)), "hide", "Hide artist", DIM);
+            ui.painter().galley(banner.left_bottom() + vec2(MARGIN, -12.0 - name.size().y), name, ink());
+            line(ui, pos2(ui.max_rect().left() + MARGIN, banner.bottom() + 20.0), width - 2.0 * MARGIN - 90.0, &page.subtitle, regular(14.0), soft());
+            hide = tap(ui, Rect::from_min_max(pos2(banner.right() - 120.0, banner.bottom()), banner.right_bottom() + vec2(0.0, 40.0)), "hide", "Hide artist", soft());
             ui.painter().text(pos2(banner.right() - MARGIN, banner.bottom() + 20.0), Align2::RIGHT_CENTER, "Hide artist", semibold(14.0), hide.1);
             banner.bottom() + 32.0
         } else {
             let side = (width * 0.56).min(260.0).min(high * 0.56);
             let cover = Rect::from_center_size(pos2(ui.max_rect().center().x, top + 12.0 + side / 2.0), Vec2::splat(side));
-            shadow(ui, cover);
+            shadow(ui, cover, 10);
             self.cover(ui, s, page.cover.as_deref(), crate::player::COVER_PX, false, cover, 10);
-            let y = middle(ui, cover.bottom() + 20.0, &page.title, 3, bold(24.0), TEXT);
-            middle(ui, y + 4.0, &page.subtitle, 2, regular(14.0), DIM)
+            let y = middle(ui, cover.bottom() + 20.0, &page.title, 3, bold(24.0), ink());
+            middle(ui, y + 4.0, &page.subtitle, 2, regular(14.0), soft())
         };
         if !page.tracks.is_empty() {
             let half = (width - 2.0 * MARGIN - 12.0) / 2.0;
             let left = pos2(ui.max_rect().left() + MARGIN, y + 38.0);
-            if pill(ui, left, half, Some(""), "Play", TEXT, BACKGROUND).0 {
+            if pill(ui, left, half, Some(""), "Play", ink(), BACKGROUND).0 {
                 self.player.send(Cmd::Play(page.tracks.clone(), 0));
             }
-            if pill(ui, left + vec2(half + 12.0, 0.0), half, Some(SHUFFLE), "Shuffle", glass(0.12), TEXT).0 {
+            if pill(ui, left + vec2(half + 12.0, 0.0), half, Some(SHUFFLE), "Shuffle", glass(0.12), ink()).0 {
                 self.player.send(Cmd::PlayShuffled(page.tracks.clone()));
             }
             y += 70.0;
@@ -621,7 +678,7 @@ impl App {
         ui.painter().circle_filled(logo, 14.0, RED);
         ui.painter().circle_stroke(logo, 8.5, egui::Stroke::new(1.5, Color32::WHITE));
         play_glyph(ui, logo, 4.2, Color32::WHITE, false);
-        ui.painter().text(logo + vec2(23.0, 0.0), Align2::LEFT_CENTER, "Music", bold(22.0), TEXT);
+        ui.painter().text(logo + vec2(23.0, 0.0), Align2::LEFT_CENTER, "Music", bold(22.0), ink());
         self.gear(ui, area);
         let mut list = area.with_min_y(area.top() + TOP);
         // A sign-in that failed.
@@ -635,15 +692,15 @@ impl App {
 
     /// The account's playlists, songs, albums and artists.
     fn library(&mut self, ui: &mut Ui, s: &mut State, area: Rect) {
-        ui.painter().text(area.left_top() + vec2(MARGIN, TOP / 2.0), Align2::LEFT_CENTER, "Library", bold(22.0), TEXT);
+        ui.painter().text(area.left_top() + vec2(MARGIN, TOP / 2.0), Align2::LEFT_CENTER, "Library", bold(22.0), ink());
         self.gear(ui, area);
         let list = area.with_min_y(area.top() + TOP);
         if !s.signed_in {
             let at = list.center_top() + vec2(0.0, 90.0);
-            ui.painter().text(at, Align2::CENTER_CENTER, LIBRARY_ICON, icon(44.0), DIM);
-            let under = self.note(ui, list.with_min_y(at.y - 60.0), "Sign in to see your playlists, songs, albums and artists here.", DIM);
+            ui.painter().text(at, Align2::CENTER_CENTER, LIBRARY_ICON, icon(44.0), soft());
+            let under = self.note(ui, list.with_min_y(at.y - 60.0), "Sign in to see your playlists, songs, albums and artists here.", soft());
             let label = if s.signing_in { "Signing in…" } else { "Sign in" };
-            if pill(ui, pos2(area.center().x - 70.0, under.bottom() + 40.0), 140.0, None, label, TEXT, BACKGROUND).0 && !s.signing_in {
+            if pill(ui, pos2(area.center().x - 70.0, under.bottom() + 40.0), 140.0, None, label, ink(), BACKGROUND).0 && !s.signing_in {
                 self.player.send(Cmd::SignIn);
             }
             if let Some(e) = s.error.as_ref().filter(|_| s.current().is_none()) {
@@ -661,7 +718,7 @@ impl App {
 
     /// Opens Settings, from a page's top right.
     fn gear(&mut self, ui: &Ui, area: Rect) {
-        if button(ui, pos2(area.right() - MARGIN - 12.0, area.top() + TOP / 2.0), GEAR, 22.0, TEXT, "Settings") {
+        if button(ui, pos2(area.right() - MARGIN - 12.0, area.top() + TOP / 2.0), GEAR, 22.0, ink(), "Settings") {
             self.wanted.clear();
             self.opened[self.tab as usize].push(Browse::new(options::SETTINGS));
         }
@@ -670,14 +727,14 @@ impl App {
     fn search(&mut self, ui: &mut Ui, s: &mut State, area: Rect) {
         let field = Rect::from_min_size(area.min + vec2(MARGIN, 6.0), vec2(area.width() - 2.0 * MARGIN, FIELD));
         ui.painter().rect_filled(field, 21, glass(0.1));
-        ui.painter().text(field.left_center() + vec2(24.0, 0.0), Align2::CENTER_CENTER, SEARCH, icon(18.0), DIM);
+        ui.painter().text(field.left_center() + vec2(24.0, 0.0), Align2::CENTER_CENTER, SEARCH, icon(18.0), soft());
         let inner = Rect::from_min_max(field.min + vec2(44.0, 0.0), field.max - vec2(TOUCH, 0.0));
         let edit = egui::TextEdit::singleline(&mut self.query)
             .id(Id::unique(FIELD_ID))
             .frame(egui::Frame::NONE)
             .font(regular(17.0))
-            .text_color(TEXT)
-            .hint_text(egui::RichText::new("Search songs, albums, artists").color(DIM))
+            .text_color(ink())
+            .hint_text(egui::RichText::new("Search songs, albums, artists").color(soft()))
             .align(Align2::LEFT_CENTER);
         let edit = ui.put(inner, edit);
         let found = s.results.clone();
@@ -688,7 +745,7 @@ impl App {
             self.all_songs = false;
             self.player.send(Cmd::Search(self.query.trim().to_owned()));
         }
-        if !self.query.is_empty() && button(ui, field.right_center() - vec2(24.0, 0.0), CLOSE, 18.0, DIM, "Clear") {
+        if !self.query.is_empty() && button(ui, field.right_center() - vec2(24.0, 0.0), CLOSE, 18.0, soft(), "Clear") {
             self.query.clear();
             // Back to what there is to explore.
             s.results = Default::default();
@@ -716,7 +773,7 @@ impl App {
                 if some.len() < found.songs.len() {
                     let label = if app.all_songs { "Show less" } else { "Show all" };
                     let rect = Rect::from_min_max(pos2(head.right() - 100.0, head.bottom() - TOUCH), head.right_bottom());
-                    let (clicked, color) = tap(ui, rect, "all", label, DIM);
+                    let (clicked, color) = tap(ui, rect, "all", label, soft());
                     ui.painter().text(pos2(head.right() - MARGIN, head.bottom() - 23.0), Align2::RIGHT_CENTER, label, semibold(14.0), color);
                     app.all_songs ^= clicked;
                 }
@@ -746,8 +803,8 @@ impl App {
         let x = picture.right() + 14.0;
         let plays = matches!(c.target, Target::Song(_));
         let right = rect.right() - if plays { 66.0 } else { 14.0 };
-        line(ui, pos2(x, rect.center().y - 12.0), right - x, &c.title, bold(20.0), TEXT);
-        line(ui, pos2(x, rect.center().y + 14.0), right - x, &c.subtitle, regular(13.0), DIM);
+        line(ui, pos2(x, rect.center().y - 12.0), right - x, &c.title, bold(20.0), ink());
+        line(ui, pos2(x, rect.center().y + 14.0), right - x, &c.subtitle, regular(13.0), soft());
         if plays {
             let at = pos2(rect.right() - 36.0, rect.center().y);
             ui.painter().circle_filled(at, 21.0, Color32::WHITE);
@@ -768,19 +825,19 @@ impl App {
             self.open = true;
         }
         let cover = Rect::from_center_size(pos2(rect.left() + MARGIN + 22.0, rect.center().y), Vec2::splat(44.0));
-        self.cover(ui, s, track.cover.as_deref(), THUMB_PX, false, cover, 5);
+        self.cover(ui, s, track.cover.as_deref(), THUMB_PX, false, cover, self.look.thumb);
         let end = rect.right() - 12.0 - TOUCH * 2.0;
         let (x, width) = (cover.right() + 12.0, end - cover.right() - 20.0);
-        line(ui, pos2(x, rect.center().y - 9.0), width, &track.title, semibold(15.0), TEXT);
+        line(ui, pos2(x, rect.center().y - 9.0), width, &track.title, semibold(15.0), ink());
         // A note is always newer than the error.
         let (under, color) = match (&s.error, &s.note) {
-            (_, Some(n)) => (n.as_str(), DIM),
+            (_, Some(n)) => (n.as_str(), soft()),
             (Some(e), _) => (e.as_str(), ERROR),
-            _ => (track.artists.as_str(), DIM),
+            _ => (track.artists.as_str(), soft()),
         };
         line(ui, pos2(x, rect.center().y + 10.0), width, under, regular(13.0), color);
         self.play_button(ui, s, pos2(end + TOUCH / 2.0, rect.center().y), 19.0);
-        if button(ui, pos2(end + TOUCH * 1.5, rect.center().y), FORWARD, 21.0, TEXT, "Next song") {
+        if button(ui, pos2(end + TOUCH * 1.5, rect.center().y), FORWARD, 21.0, ink(), "Next song") {
             self.player.send(Cmd::Next);
         }
         let part = (s.position / s.length.max(1.0)).clamp(0.0, 1.0) as f32;
@@ -808,7 +865,7 @@ impl App {
         let width = rect.width() / 3.0;
         for (i, (tab, glyph, label)) in [(Tab::Home, HOUSE, "Home"), (Tab::Search, SEARCH, "Search"), (Tab::Library, LIBRARY_ICON, "Library")].into_iter().enumerate() {
             let half = Rect::from_min_size(rect.min + vec2(width * i as f32, 0.0), vec2(width, rect.height()));
-            let (clicked, color) = tap(ui, half, "tab", label, if self.tab == tab { TEXT } else { DIM });
+            let (clicked, color) = tap(ui, half, "tab", label, if self.tab == tab { ink() } else { soft() });
             if self.tab == tab {
                 ui.painter().rect_filled(Rect::from_center_size(half.center_top() + vec2(0.0, 18.0), vec2(56.0, 28.0)), 14, glass(0.12));
             }
@@ -873,7 +930,7 @@ impl App {
         } else if self.view == View::Cover && s.both() {
             self.sides(ui, s, head);
         } else {
-            ui.painter().text(head, Align2::CENTER_CENTER, title, semibold(14.0), DIM);
+            ui.painter().text(head, Align2::CENTER_CENTER, title, semibold(14.0), soft());
         }
         // Upright, the controls keep their room; the cover takes what's left.
         let cover = if wide {
@@ -893,18 +950,15 @@ impl App {
         self.settled = std::mem::replace(&mut self.list, list) == list;
         match self.view {
             View::Queue => self.queue(ui, s, list),
-            View::Lyrics if s.picture => _ = self.note(ui, list, "Music videos play without lyrics. Pick Song to read along.", DIM),
+            View::Lyrics if s.picture => _ = self.note(ui, list, "Music videos play without lyrics. Pick Song to read along.", soft()),
             View::Lyrics => self.lyrics(ui, s, &heard, list),
             // As wide as the screen: a video is wider than it's high.
             View::Cover if s.picture => self.picture(ui, s, track, cover.with_min_x(area.left()).with_max_x(area.right()), cover),
-            View::Cover => {
-                shadow(ui, cover);
-                self.cover(ui, s, track.cover.as_deref(), crate::player::COVER_PX, true, cover, 10);
-            }
+            View::Cover => self.front(ui, s, track, cover),
         }
         let beside = wide && self.view != View::Cover;
         if beside {
-            self.cover(ui, s, track.cover.as_deref(), THUMB_PX, false, cover, 6);
+            self.cover(ui, s, track.cover.as_deref(), THUMB_PX, false, cover, self.look.thumb);
         }
         self.controls(ui, s, track, column, top + 40.0, if beside { cover.width() + 12.0 } else { 0.0 });
         if self.menu {
@@ -914,10 +968,10 @@ impl App {
 
     /// Now Playing's way out, and its menu.
     fn corners(&mut self, ui: &Ui, area: Rect) {
-        if button(ui, area.left_top() + vec2(MARGIN + 12.0, 28.0), DOWN, 26.0, TEXT, "Close") {
+        if button(ui, area.left_top() + vec2(MARGIN + 12.0, 28.0), DOWN, 26.0, ink(), "Close") {
             self.open = false;
         }
-        if button(ui, area.right_top() + vec2(-MARGIN - 12.0, 28.0), MORE, 22.0, TEXT, "More") {
+        if button(ui, area.right_top() + vec2(-MARGIN - 12.0, 28.0), MORE, 22.0, ink(), "More") {
             self.menu = true;
         }
     }
@@ -968,18 +1022,18 @@ impl App {
         if s.both() {
             self.sides(ui, s, area.center_top() + vec2(0.0, 28.0));
         }
-        if button(ui, area.right_top() + vec2(-MARGIN - 64.0, 28.0), QUEUE, 21.0, TEXT, "Up next") {
+        if button(ui, area.right_top() + vec2(-MARGIN - 64.0, 28.0), QUEUE, 21.0, ink(), "Up next") {
             self.view = View::Queue;
         }
         self.transport(ui, s, screen.center(), 110.0);
         let bar = area.shrink2(vec2(24.0, 0.0));
         let y = area.bottom() - 32.0;
         let (under, color) = match (&s.error, &s.note) {
-            (_, Some(n)) => (n.as_str(), DIM),
+            (_, Some(n)) => (n.as_str(), soft()),
             (Some(e), _) => (e.as_str(), ERROR),
-            _ => (track.artists.as_str(), DIM),
+            _ => (track.artists.as_str(), soft()),
         };
-        line(ui, pos2(bar.left(), y - 58.0), bar.width(), &track.title, bold(20.0), TEXT);
+        line(ui, pos2(bar.left(), y - 58.0), bar.width(), &track.title, bold(20.0), ink());
         line(ui, pos2(bar.left(), y - 34.0), bar.width(), under, regular(14.0), color);
         self.progress(ui, s, Rect::from_center_size(pos2(bar.center().x, y), vec2(bar.width(), TOUCH)));
         if self.menu {
@@ -990,10 +1044,10 @@ impl App {
     /// Previous, play or pause, and next, `apart` from each other.
     fn transport(&mut self, ui: &Ui, s: &State, at: Pos2, apart: f32) {
         self.play_button(ui, s, at, 35.0);
-        if button(ui, at - vec2(apart, 0.0), BACK, 28.0, TEXT, "Previous song") {
+        if button(ui, at - vec2(apart, 0.0), BACK, 28.0, ink(), "Previous song") {
             self.player.send(Cmd::Previous);
         }
-        if button(ui, at + vec2(apart, 0.0), FORWARD, 28.0, TEXT, "Next song") {
+        if button(ui, at + vec2(apart, 0.0), FORWARD, 28.0, ink(), "Next song") {
             self.player.send(Cmd::Next);
         }
     }
@@ -1002,10 +1056,10 @@ impl App {
     /// `column` to the row at its bottom.
     fn controls(&mut self, ui: &mut Ui, s: &mut State, track: &Track, column: Rect, mut y: f32, indent: f32) {
         let (left, width, center) = (column.left(), column.width(), column.center().x);
-        line(ui, pos2(left + indent, y), width - indent, &track.title, bold(if indent > 0.0 { 20.0 } else { 26.0 }), TEXT);
+        line(ui, pos2(left + indent, y), width - indent, &track.title, bold(if indent > 0.0 { 20.0 } else { 26.0 }), ink());
         y += 30.0;
         let artist = Rect::from_min_max(pos2(left + indent, y - 17.0), pos2(column.right(), y + 17.0));
-        let (clicked, color) = if track.artist_id.is_some() { tap(ui, artist, "artist", &track.artists, DIM) } else { (false, DIM) };
+        let (clicked, color) = if track.artist_id.is_some() { tap(ui, artist, "artist", &track.artists, soft()) } else { (false, soft()) };
         line(ui, artist.left_center(), artist.width(), &track.artists, regular(17.0), color);
         if let Some(id) = track.artist_id.as_ref().filter(|_| clicked) {
             self.go(&Target::Page(Browse::new(id)));
@@ -1016,14 +1070,14 @@ impl App {
 
         y += 76.0;
         self.transport(ui, s, pos2(center, y), 80.0);
-        if button(ui, pos2(left + 12.0, y), SHUFFLE, 22.0, if s.unshuffled.is_some() { self.accent } else { DIM }, "Shuffle") {
+        if button(ui, pos2(left + 12.0, y), SHUFFLE, 22.0, if s.unshuffled.is_some() { self.accent } else { soft() }, "Shuffle") {
             self.player.send(Cmd::Shuffle);
         }
         let repeat = if s.repeat == Repeat::One { REPEAT_ONE } else { REPEAT };
-        if button(ui, pos2(left + width - 12.0, y), repeat, 22.0, if s.repeat == Repeat::Off { DIM } else { self.accent }, "Repeat") {
+        if button(ui, pos2(left + width - 12.0, y), repeat, 22.0, if s.repeat == Repeat::Off { soft() } else { self.accent }, "Repeat") {
             self.player.send(Cmd::Repeat);
         }
-        if let Some((e, color)) = s.note.as_ref().map(|n| (n, DIM)).or(s.error.as_ref().map(|e| (e, ERROR))) {
+        if let Some((e, color)) = s.note.as_ref().map(|n| (n, soft())).or(s.error.as_ref().map(|e| (e, ERROR))) {
             // As much as fits over the row.
             let rows = (((column.bottom() - 59.0 - y - 44.0) / 18.0) as usize).clamp(1, 4);
             let text = wrapped(ui, width, rows, e, regular(14.0), color);
@@ -1035,16 +1089,16 @@ impl App {
     /// What else there is to do with the playing song, its right top at `at`.
     fn song_menu(&mut self, ui: &Ui, track: &Track, screen: Rect, at: Pos2) {
         // Tapped anywhere else, it closes.
-        let (away, _) = tap(ui, screen, "away", "Close menu", TEXT);
+        let (away, _) = tap(ui, screen, "away", "Close menu", ink());
         let mut rows = vec![("Hide this song".to_owned(), None)];
         rows.extend(track.artist_id.clone().map(|id| (format!("Hide {}", first_artist(&track.artists)), Some(id))));
         let width = 260.0;
         let rect = Rect::from_min_size(at - vec2(width, 0.0), vec2(width, 48.0 * rows.len() as f32 + 46.0));
-        shadow(ui, rect);
+        shadow(ui, rect, 14);
         ui.painter().rect_filled(rect, 14, Color32::from_rgb(0x2a, 0x26, 0x2e));
         for (i, (label, artist)) in rows.into_iter().enumerate() {
             let row = Rect::from_min_size(rect.min + vec2(0.0, 48.0 * i as f32), vec2(width, 48.0));
-            let (clicked, color) = tap(ui, row, "menu", &label, TEXT);
+            let (clicked, color) = tap(ui, row, "menu", &label, ink());
             line(ui, row.left_center() + vec2(MARGIN, 0.0), width - 2.0 * MARGIN, &label, semibold(15.0), color);
             if clicked {
                 match artist {
@@ -1055,8 +1109,8 @@ impl App {
             }
             self.menu &= !clicked;
         }
-        let note = wrapped(ui, width - 2.0 * MARGIN, 2, "Settings, Content & ratings, shows them again.", regular(12.5), DIM);
-        ui.painter().galley(pos2(rect.left() + MARGIN, rect.bottom() - 42.0), note, DIM);
+        let note = wrapped(ui, width - 2.0 * MARGIN, 2, "Settings, Content & ratings, shows them again.", regular(12.5), soft());
+        ui.painter().galley(pos2(rect.left() + MARGIN, rect.bottom() - 42.0), note, soft());
         self.menu &= !away;
     }
 
@@ -1069,7 +1123,7 @@ impl App {
             ui.painter().vline(rate.center().x, rate.shrink(14.0).y_range(), egui::Stroke::new(1.0, glass(0.25)));
         }
         for (x, glyph, rating, label) in [(27.0, THUMB_UP, Rating::Like, "Like"), (81.0, THUMB_DOWN, Rating::Dislike, "Dislike")].into_iter().take(1 + usize::from(both)) {
-            let color = if s.rating() == rating { self.accent } else { TEXT };
+            let color = if s.rating() == rating { self.accent } else { ink() };
             if button(ui, pos2(rate.left() + x, row.center().y), glyph, 19.0, color, label) {
                 self.player.send(Cmd::Rate(rating));
             }
@@ -1078,8 +1132,8 @@ impl App {
         for (i, (view, glyph, label)) in [(None, RADIO, "Radio"), (Some(View::Lyrics), MIC, "Lyrics"), (Some(View::Queue), QUEUE, "Up next")].into_iter().enumerate() {
             let rect = Rect::from_min_size(pos2(rate.right() + 8.0 + step * i as f32, row.top()), vec2(step - 8.0, row.height()));
             let on = view == Some(self.view);
-            let (clicked, fill) = tap(ui, rect, "action", label, if on { TEXT } else { glass(0.12) });
-            let color = if on { BACKGROUND } else { TEXT };
+            let (clicked, fill) = tap(ui, rect, "action", label, if on { ink() } else { glass(0.12) });
+            let color = if on { BACKGROUND } else { ink() };
             ui.painter().rect_filled(rect, 16, fill);
             ui.painter().text(rect.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, glyph, icon(17.0), color);
             ui.painter().text(rect.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, label, semibold(11.0), color);
@@ -1117,9 +1171,9 @@ impl App {
         ui.painter().rect_filled(groove.with_max_x(x), 3, Color32::WHITE);
         ui.painter().circle_filled(pos2(x, groove.center().y), if held { 9.0 } else { 6.0 }, Color32::WHITE);
         let y = bar.center().y + 20.0;
-        ui.painter().text(pos2(bar.left(), y), Align2::LEFT_CENTER, clock(part * s.length), regular(13.0), DIM);
+        ui.painter().text(pos2(bar.left(), y), Align2::LEFT_CENTER, clock(part * s.length), regular(13.0), soft());
         let end = if self.settings.on(TIME_LEFT) { format!("-{}", clock((1.0 - part) * s.length)) } else { clock(s.length) };
-        ui.painter().text(pos2(bar.right(), y), Align2::RIGHT_CENTER, end, regular(13.0), DIM);
+        ui.painter().text(pos2(bar.right(), y), Align2::RIGHT_CENTER, end, regular(13.0), soft());
     }
 
     /// Which of a song's lyrics show: the ones picked, else the first.
@@ -1137,13 +1191,13 @@ impl App {
         };
         let mut label = format!("{}, {timed}", sources[i].provider.name());
         if sources.len() == 1 {
-            ui.painter().text(at, Align2::CENTER_CENTER, label, semibold(14.0), DIM);
+            ui.painter().text(at, Align2::CENTER_CENTER, label, semibold(14.0), soft());
             return;
         }
         label += &format!("  {}/{}", i + 1, sources.len());
         let text = ui.painter().layout_no_wrap(label.clone(), semibold(14.0), Color32::PLACEHOLDER);
         let rect = Rect::from_center_size(at, text.size() + vec2(28.0, 14.0));
-        let (clicked, color) = tap(ui, rect.with_min_y(at.y - TOUCH / 2.0).with_max_y(at.y + TOUCH / 2.0), "source", &label, TEXT);
+        let (clicked, color) = tap(ui, rect.with_min_y(at.y - TOUCH / 2.0).with_max_y(at.y + TOUCH / 2.0), "source", &label, ink());
         ui.painter().rect_filled(rect, rect.height() / 2.0, glass(0.09));
         ui.painter().galley(at - text.size() / 2.0, text, color);
         if clicked {
@@ -1158,7 +1212,7 @@ impl App {
             // Its length tells it from other versions.
             None if s.length == 0.0 && s.loading => return self.spinner(ui, area.center()),
             None if s.length == 0.0 => {
-                self.note(ui, area, "The lyrics come once the song plays.", DIM);
+                self.note(ui, area, "The lyrics come once the song plays.", soft());
                 return;
             }
             None => {
@@ -1168,7 +1222,7 @@ impl App {
             Some(None) => return self.spinner(ui, area.center()),
             Some(Some(Err(e))) => {
                 let under = self.note(ui, area, e, ERROR);
-                if pill(ui, pos2(area.center().x - 60.0, under.bottom() + 40.0), 120.0, None, "Try again", glass(0.12), TEXT).0 {
+                if pill(ui, pos2(area.center().x - 60.0, under.bottom() + 40.0), 120.0, None, "Try again", glass(0.12), ink()).0 {
                     self.player.send(look_up);
                 }
                 return;
@@ -1176,7 +1230,7 @@ impl App {
             Some(Some(Ok(sources))) => sources.clone(),
         };
         let Some(lyrics) = sources.get(self.source(&track.id, &sources)) else {
-            self.note(ui, area, "No lyrics for this song.", DIM);
+            self.note(ui, area, "No lyrics for this song.", soft());
             return;
         };
         // Some languages are read as they are.
@@ -1215,8 +1269,7 @@ impl App {
         let position = s.position + if s.playing { (now - self.heard.1).min(0.5) * speed } else { 0.0 };
         let delay = self.settings.delay();
         let t = self.clock.tick(position, s.playing.then_some(speed), now) - delay;
-        let on = |setting| self.settings.on(setting);
-        let style = style::look(self.settings.get(HIGHLIGHT) == 0, on(WAVE), on(GLOW));
+        let style = self.look.style(self.settings.get(HIGHLIGHT) == 0, self.settings.on(WAVE), self.settings.on(GLOW));
         let mut h = std::hash::DefaultHasher::new();
         (&track.id, lyrics.provider, self.settings.get(FONT), self.settings.get(LYRICS_FONT), instead, std::ptr::from_ref(style) as usize).hash(&mut h);
         (under.latin.iter().map(|l| l.map(|l| l.text())).collect::<Vec<_>>(), &under.translated).hash(&mut h);
@@ -1257,7 +1310,7 @@ impl App {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
         // Scrolled away, they follow again by themselves after a while, or at once.
-        if out.user_scrolling && pill(ui, pos2(area.center().x - 80.0, area.bottom() - 28.0), 160.0, None, "Follow the song", TEXT, BACKGROUND).0 {
+        if out.user_scrolling && pill(ui, pos2(area.center().x - 80.0, area.bottom() - 28.0), 160.0, None, "Follow the song", ink(), BACKGROUND).0 {
             self.karaoke.resume();
         }
     }
@@ -1276,8 +1329,8 @@ impl App {
             for (i, l) in lyrics.lines.iter().enumerate().filter(|(_, l)| !l.instrumental) {
                 let latin = under.latin[i].map(|l| l.text());
                 let (text, latin) = if instead { (latin.unwrap_or(&l.text), None) } else { (l.text.as_str(), latin) };
-                let small = |t| (t, regular(size * 0.62 * app.extra_size()), DIM);
-                for (text, font, color) in [Some((text, named(size, font), TEXT.gamma_multiply(0.92))), latin.map(small), under.translated[i].map(small)].into_iter().flatten() {
+                let small = |t| (t, regular(size * 0.62 * app.extra_size()), soft());
+                for (text, font, color) in [Some((text, named(size, font), ink().gamma_multiply(0.92))), latin.map(small), under.translated[i].map(small)].into_iter().flatten() {
                     let mut job = crate::bidi::job(text, font, color);
                     job.wrap.max_width = ui.available_width() - 48.0;
                     let text = ui.painter().layout_job(job);
@@ -1318,7 +1371,7 @@ fn first_artist(artists: &str) -> &str {
 
 /// A label in the middle of a button's height, clear of the stripe at its left.
 fn line_in(ui: &Ui, rect: Rect, text: &str) {
-    line(ui, rect.left_center() + vec2(18.0, 0.0), rect.width() - 28.0, text, semibold(14.0), TEXT);
+    line(ui, rect.left_center() + vec2(18.0, 0.0), rect.width() - 28.0, text, semibold(14.0), ink());
 }
 
 /// Whether the phone is held sideways.
@@ -1326,9 +1379,32 @@ fn wide(screen: Rect) -> bool {
     screen.width() > screen.height()
 }
 
-fn shadow(ui: &Ui, rect: Rect) {
+fn shadow(ui: &Ui, rect: Rect, radius: u8) {
     let shadow = egui::Shadow { offset: [0, 10], blur: 50, spread: 0, color: shade(0.5) };
-    ui.painter().add(shadow.as_shape(rect, 10));
+    ui.painter().add(shadow.as_shape(rect, radius));
+}
+
+/// The `uv` part of a cover as a disc, turned by `angle`. Its edge fades over a pixel: a mesh
+/// isn't smoothed.
+fn disc(ui: &Ui, t: &TextureHandle, uv: Rect, at: Pos2, r: f32, angle: f32) {
+    const SIDES: u32 = 240;
+    let feather = 0.5 / ui.ctx().pixels_per_point();
+    let mut mesh = egui::Mesh::with_texture(t.id());
+    let mut add = |pos, uv, color| mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
+    add(at, uv.center(), Color32::WHITE);
+    for i in 0..SIDES {
+        let a = i as f32 / SIDES as f32 * std::f32::consts::TAU;
+        let rim = uv.center() + Vec2::angled(a - angle) * uv.size() / 2.0;
+        add(at + Vec2::angled(a) * (r - feather), rim, Color32::WHITE);
+        add(at + Vec2::angled(a) * (r + feather), rim, Color32::TRANSPARENT);
+    }
+    for i in 0..SIDES {
+        let (this, next) = (1 + 2 * i, 1 + 2 * ((i + 1) % SIDES));
+        mesh.add_triangle(0, this, next);
+        mesh.add_triangle(this, this + 1, next);
+        mesh.add_triangle(this + 1, next + 1, next);
+    }
+    ui.painter().add(mesh);
 }
 
 impl eframe::App for App {
@@ -1389,14 +1465,14 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(if s.playing { 16 } else { 100 }));
         }
         if up < 1.0 {
-            self.backdrop(ui, screen, screen, false);
+            self.backdrop(ui, &mut s, screen, screen, None);
             ui.add_enabled_ui(!self.open, |ui| self.under(ui, &mut s, track.as_ref(), screen, area, moved));
         }
         if up > 0.0
             && let Some(t) = &track
         {
             let down = vec2(0.0, (1.0 - up) * screen.height());
-            self.backdrop(ui, screen, screen.translate(down).intersect(screen), true);
+            self.backdrop(ui, &mut s, screen, screen.translate(down).intersect(screen), Some(t));
             self.now_playing(ui, &mut s, t, screen.translate(down), area.translate(down));
         }
     }
@@ -1421,7 +1497,7 @@ impl App {
             ui.painter().circle_filled(back, 17.0, shade(0.45));
             // From the left edge inwards, as everywhere on an iPhone.
             let pulled = finger.is_some_and(|(from, to)| from.x < 24.0 && to.x - from.x > 70.0) && self.sideways == Some(true);
-            if button(ui, back - vec2(1.0, 0.0), LEFT, 22.0, TEXT, "Back") || (pulled && ui.is_enabled()) {
+            if button(ui, back - vec2(1.0, 0.0), LEFT, 22.0, ink(), "Back") || (pulled && ui.is_enabled()) {
                 self.opened[self.tab as usize].pop();
                 // One pull, one page.
                 self.sideways = Some(false);
@@ -1497,6 +1573,7 @@ mod tests {
     use crate::lyrics::{Line, Part};
     use crate::pages::Found;
     use crate::versions::Version;
+    use serde_json::json;
     use egui::{Event, PointerButton, TouchDeviceId, TouchId, TouchPhase};
 
     /// The real screens over the silent player, touched by a finger.
@@ -1747,12 +1824,24 @@ mod tests {
         // Themes, the first under Look: past the search field and Listening's six.
         phone.tap(pos2(150.0, 102.0 + 42.0 + 6.0 * 54.0 + 42.0 + 27.0));
         assert_eq!(phone.app.opened[0].len(), 2);
-        // "Classic", the right half of the first row.
-        let look = TOP + 94.0;
+        // The first row: Aeri's picture and Classic's.
+        let look = TOP + 140.0;
         phone.tap(pos2(300.0, look));
         assert!(phone.app.settings.get(BACKDROP) == 2 && phone.app.accent == settings::ACCENTS[0]);
         phone.tap(pos2(100.0, look));
         assert!(phone.app.settings.get(BACKDROP) == 0 && phone.app.settings.accent().is_none());
+        // Shared ones come after, and bring their colors.
+        let night = json!({ "slug": "night", "name": "Night", "body": { "accent": "#80d6fe", "app": { "text_color": "#ffeecc" } } });
+        let night = Arc::new(Theme::read(&night).unwrap());
+        phone.app.player.state().themes = Some([night.clone()].into());
+        phone.tap(pos2(100.0, look + 150.0));
+        assert_eq!(phone.app.settings.theme, Some(night));
+        assert!(phone.app.accent == Color32::from_rgb(0x80, 0xd6, 0xfe) && ink() == Color32::from_rgb(0xff, 0xee, 0xcc));
+        // Gone from the site, the one in use still shows.
+        phone.app.player.state().themes = Some([].into());
+        phone.tap(pos2(300.0, look));
+        assert!(phone.app.settings.theme.is_none() && ink() == TEXT);
+        phone.tap(pos2(100.0, look));
         phone.tap(pos2(24.0, 24.0));
         // Playback, the first category, and its first switch.
         phone.tap(pos2(150.0, 102.0 + 42.0 + 27.0));
