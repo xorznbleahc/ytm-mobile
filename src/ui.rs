@@ -1,7 +1,12 @@
 //! The screens, in Aeri's look (ytm-rs, GPL-3.0): its moving cover background, shelves,
 //! cards and player bar, laid out for a phone held in one hand.
 
+// Taken whole from Aeri, with parts only its themes use.
+#[allow(dead_code)]
+mod karaoke;
 mod parts;
+#[allow(dead_code)]
+mod style;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,10 +15,12 @@ use egui::scroll_area::{ScrollBarVisibility, ScrollSource};
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2};
 
 use crate::art;
+use crate::lyrics::{Lyrics, Provider, Sync};
 use crate::pages::{Browse, Card, Chip, EXPLORE, HOME, Items, Kind, LIBRARY, Link, Page, Rating, Shelf, Target};
 use crate::player::{Cmd, Player, Repeat, State, THUMB_PX};
-use crate::settings::{self, Settings, ACCENT, BACKDROP, BRIGHTNESS, FONT, SIZE, THEMES, TIMING};
+use crate::settings::{self, Settings, ACCENT, BACKDROP, BRIGHTNESS, DELAY, FONT, GLOW, HIGHLIGHT, LATIN, NETEASE, SIZE, THEMES, TRANSLATION, WAVE, WEIGHT};
 use crate::shader::{Background, Params};
+use crate::translate::Extras;
 use crate::yt::{Track, sized};
 pub use parts::RED;
 use parts::*;
@@ -43,11 +50,6 @@ const FADE: f64 = 1.2;
 const TEXTURES_KEPT: usize = 150;
 /// Settings opens over a tab as its pages do.
 const SETTINGS: &str = "settings";
-/// How long lyrics stay where a finger left them before they follow the song again.
-const LET_GO: f64 = 4.0;
-/// Lines light up this much before they're sung, as Aeri's do.
-const LEAD: f64 = 0.115;
-
 /// What Now Playing shows over its controls.
 #[derive(Clone, Copy, PartialEq)]
 enum View {
@@ -94,13 +96,15 @@ pub struct App {
     view: View,
     /// The song's position as the player last gave it, and when.
     heard: (f64, f64),
-    /// Where the queue or the lyrics were drawn last, and whether that's where they stay:
-    /// bringing a line to the middle goes wrong while they slide.
+    /// Where the queue was drawn last, and whether that's where it stays: bringing a song to
+    /// the middle goes wrong while it slides.
     list: Rect,
     settled: bool,
-    /// The lyrics' line that was brought to the middle, and when a finger last held them.
-    followed: Option<usize>,
-    held: f64,
+    /// The lyrics as they're drawn, and their own clock.
+    karaoke: karaoke::View,
+    clock: Clock,
+    /// Whose lyrics were picked for a song, in place of the first there are.
+    picked: HashMap<String, Provider>,
     /// The finger on the screen moves sideways, or up and down; unknown until it moved.
     sideways: Option<bool>,
     /// "Sign out" was tapped once: the second tap does it.
@@ -145,8 +149,9 @@ impl App {
             heard: (0.0, 0.0),
             list: Rect::NOTHING,
             settled: false,
-            followed: None,
-            held: f64::MIN,
+            karaoke: Default::default(),
+            clock: Default::default(),
+            picked: Default::default(),
             sideways: None,
             sure: false,
             seeking: None,
@@ -658,8 +663,20 @@ impl App {
             }
 
             Self::heading(ui, None, "Lyrics");
+            app.choice(ui, HIGHLIGHT);
             app.choice(ui, SIZE);
-            app.choice(ui, TIMING);
+            app.choice(ui, WEIGHT);
+            if app.settings.get(HIGHLIGHT) != 2 {
+                for setting in [WAVE, GLOW, DELAY] {
+                    app.choice(ui, setting);
+                }
+            }
+            app.choice(ui, TRANSLATION);
+            app.choice(ui, LATIN);
+            if app.choice(ui, NETEASE) {
+                // They're looked up again, now with it or without.
+                s.lyrics.clear();
+            }
         });
     }
 
@@ -674,7 +691,15 @@ impl App {
     fn choice(&mut self, ui: &mut Ui, setting: usize) -> bool {
         let settings::Setting { title, options, .. } = settings::ALL[setting];
         let rect = Self::option(ui, title);
-        let tapped = segments(ui, rect, title, options, Some(self.settings.get(setting)));
+        let chosen = self.settings.get(setting);
+        let tapped = if options.len() > 5 {
+            // Too many to fit side by side: a row that swipes.
+            let chips: Vec<Chip> = options.iter().enumerate().map(|(i, o)| Chip { title: (*o).into(), selected: i == chosen, page: Browse::new(i.to_string()) }).collect();
+            let mut row = ui.new_child(UiBuilder::new().max_rect(rect.expand2(vec2(MARGIN, 0.0))).id_salt(title));
+            self.chips(&mut row, &chips).and_then(|page| page.id.parse().ok())
+        } else {
+            segments(ui, rect, title, options, Some(chosen))
+        };
         if let Some(i) = tapped {
             self.settings.set(setting, i);
         }
@@ -900,11 +925,17 @@ impl App {
         if button(ui, area.left_top() + vec2(MARGIN + 12.0, 28.0), DOWN, 26.0, TEXT, "Close") {
             self.open = false;
         }
-        ui.painter().text(area.center_top() + vec2(0.0, 28.0), Align2::CENTER_CENTER, match self.view {
+        let title = match self.view {
             View::Cover => "Now playing",
             View::Queue => "Up next",
             View::Lyrics => "Lyrics",
-        }, semibold(14.0), DIM);
+        };
+        let sources = if let Some(Some(Ok(l))) = s.lyrics.get(&track.id) { l.clone() } else { Arc::default() };
+        if self.view == View::Lyrics && !sources.is_empty() {
+            self.sources(ui, area.center_top() + vec2(0.0, 28.0), &track.id, &sources);
+        } else {
+            ui.painter().text(area.center_top() + vec2(0.0, 28.0), Align2::CENTER_CENTER, title, semibold(14.0), DIM);
+        }
         let left = area.left() + 24.0;
         let width = area.width() - 48.0;
         // The controls keep their room; the cover takes what's left.
@@ -980,7 +1011,6 @@ impl App {
             ui.painter().text(rect.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, glyph, icon(17.0), color);
             ui.painter().text(rect.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, label, semibold(11.0), color);
             if clicked {
-                self.followed = None;
                 self.view = match view {
                     Some(_) if on => View::Cover,
                     Some(view) => view,
@@ -1018,9 +1048,39 @@ impl App {
         ui.painter().text(pos2(bar.right(), y), Align2::RIGHT_CENTER, clock(s.length), regular(13.0), DIM);
     }
 
-    /// The playing song's words, the line being sung in the middle; a tapped one is played from.
+    /// Which of a song's lyrics show: the ones picked, else the first.
+    fn source(&self, id: &str, sources: &[Lyrics]) -> usize {
+        self.picked.get(id).and_then(|p| sources.iter().position(|l| l.provider == *p)).unwrap_or(0)
+    }
+
+    /// Whose lyrics show, around `at`; a tap goes on to the next source that has them.
+    fn sources(&mut self, ui: &Ui, at: Pos2, id: &str, sources: &[Lyrics]) {
+        let i = self.source(id, sources);
+        let timed = match sources[i].sync {
+            Sync::Word => "by word",
+            Sync::Line => "by line",
+            Sync::None => "not timed",
+        };
+        let mut label = format!("{}, {timed}", sources[i].provider.name());
+        if sources.len() == 1 {
+            ui.painter().text(at, Align2::CENTER_CENTER, label, semibold(14.0), DIM);
+            return;
+        }
+        label += &format!("  {}/{}", i + 1, sources.len());
+        let text = ui.painter().layout_no_wrap(label.clone(), semibold(14.0), Color32::PLACEHOLDER);
+        let rect = Rect::from_center_size(at, text.size() + vec2(28.0, 14.0));
+        let (clicked, color) = tap(ui, rect.with_min_y(at.y - TOUCH / 2.0).with_max_y(at.y + TOUCH / 2.0), "source", &label, TEXT);
+        ui.painter().rect_filled(rect, rect.height() / 2.0, glass(0.09));
+        ui.painter().galley(at - text.size() / 2.0, text, color);
+        if clicked {
+            self.picked.insert(id.to_owned(), sources[(i + 1) % sources.len()].provider);
+        }
+    }
+
+    /// The playing song's words as they're sung; a tapped line is played from.
     fn lyrics(&mut self, ui: &mut Ui, s: &mut State, track: &Track, area: Rect) {
-        let lyrics = match s.lyrics.get(&track.id) {
+        let look_up = Cmd::Lyrics(track.clone(), s.length, self.settings.get(NETEASE) == 1);
+        let sources = match s.lyrics.get(&track.id) {
             // Its length tells it from other versions.
             None if s.length == 0.0 && s.loading => return self.spinner(ui, area.center()),
             None if s.length == 0.0 => {
@@ -1029,64 +1089,121 @@ impl App {
             }
             None => {
                 s.lyrics.insert(track.id.clone(), None);
-                return self.player.send(Cmd::Lyrics(track.clone(), s.length));
+                return self.player.send(look_up);
             }
             Some(None) => return self.spinner(ui, area.center()),
             Some(Some(Err(e))) => {
                 let under = self.note(ui, area, e, ERROR);
                 if pill(ui, pos2(area.center().x - 60.0, under.bottom() + 40.0), 120.0, None, "Try again", glass(0.12), TEXT).0 {
-                    self.player.send(Cmd::Lyrics(track.clone(), s.length));
+                    self.player.send(look_up);
                 }
                 return;
             }
-            Some(Some(Ok(None))) => {
-                self.note(ui, area, "No lyrics for this song.", DIM);
-                return;
-            }
-            Some(Some(Ok(Some(l)))) => l.clone(),
+            Some(Some(Ok(sources))) => sources.clone(),
         };
-        let synced = lyrics.synced && self.settings.get(TIMING) == 0;
-        let (now, held) = ui.input(|i| (i.time, i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|at| area.contains(at))));
-        if held {
-            (self.held, self.followed) = (now, None);
+        let Some(lyrics) = sources.get(self.source(&track.id, &sources)) else {
+            self.note(ui, area, "No lyrics for this song.", DIM);
+            return;
+        };
+        let target = self.settings.get(TRANSLATION).checked_sub(1).map(|i| settings::LANGUAGES[i]);
+        let latin = self.settings.get(LATIN);
+        let extras = self.extras(s, track, lyrics, target, latin > 0);
+        let under = Under::new(lyrics, extras.as_deref(), target, latin > 0);
+        if lyrics.sync == Sync::None || self.settings.get(HIGHLIGHT) == 2 {
+            self.plain(ui, track, lyrics, &under, latin == 2, area);
+        } else {
+            self.sung(ui, s, track, lyrics, under, latin == 2, area);
         }
+    }
+
+    /// The translation of a song's lyrics, asked for the first time it's wanted.
+    fn extras(&self, s: &mut State, track: &Track, lyrics: &Lyrics, target: Option<&'static str>, latin: bool) -> Option<Arc<Extras>> {
+        if target.is_none() && !latin {
+            return None;
+        }
+        let name = format!("{} {:?} {target:?} {latin}", track.id, lyrics.provider);
+        if let Some(extras) = s.extras.get(&name) {
+            return extras.clone();
+        }
+        s.extras.insert(name.clone(), None);
+        let lines = lyrics.lines.iter().map(|l| l.text.clone()).collect();
+        self.player.send(Cmd::Extras(name, lines, lyrics.language.clone(), target, latin));
+        None
+    }
+
+    fn sung(&mut self, ui: &mut Ui, s: &mut State, track: &Track, lyrics: &Lyrics, under: Under, instead: bool, area: Rect) {
+        use std::hash::{Hash, Hasher};
+        let now = ui.input(|i| i.time);
         // The player gives the position a few times a second; in between it runs on.
         let position = s.position + if s.playing { (now - self.heard.1).min(0.5) } else { 0.0 };
-        let sung = lyrics.at(position + LEAD).filter(|_| synced);
-        let follow = synced && self.settled && now - self.held > LET_GO;
+        let delay = settings::DELAYS[self.settings.get(DELAY)];
+        let t = self.clock.tick(position, s.playing, now) - delay;
+        let on = |setting| self.settings.get(setting) == 1;
+        let style = style::look(self.settings.get(HIGHLIGHT) == 0, on(WAVE), on(GLOW));
+        let mut h = std::hash::DefaultHasher::new();
+        (&track.id, lyrics.provider, self.settings.get(FONT), instead, std::ptr::from_ref(style) as usize).hash(&mut h);
+        (under.latin.iter().map(|l| l.map(|l| l.text())).collect::<Vec<_>>(), &under.translated).hash(&mut h);
+        let own = karaoke::Own {
+            size: Some([23.0, 28.0, 34.0][self.settings.get(SIZE)]),
+            weight: Some([style::Weight::Regular, style::Weight::Semibold, style::Weight::Bold][self.settings.get(WEIGHT)]),
+            ..Default::default()
+        };
+        let frame = karaoke::Frame {
+            lyrics,
+            key: h.finish(),
+            roman: under.latin,
+            trans: under.translated,
+            roman_only: instead,
+            t,
+            playing: s.playing,
+            now,
+            rect: area.shrink2(vec2(MARGIN, 0.0)),
+            style,
+            accent: self.accent,
+            centered: false,
+            own,
+            fullscreen: false,
+            quick_scroll: false,
+            soft: false,
+        };
+        let out = self.karaoke.show(ui, frame);
+        if let Some(start) = out.seek {
+            let to = (start + delay).max(0.0);
+            // Shown there at once, before the player says so.
+            s.position = to;
+            self.heard = (to, now);
+            self.karaoke.resume();
+            self.player.send(Cmd::Seek(to));
+        }
+        if out.animating {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        // Scrolled away, they follow again by themselves after a while, or at once.
+        if out.user_scrolling && pill(ui, pos2(area.center().x - 80.0, area.bottom() - 28.0), 160.0, None, "Follow the song", TEXT, BACKGROUND).0 {
+            self.karaoke.resume();
+        }
+    }
+
+    /// Lyrics as text to scroll.
+    fn plain(&mut self, ui: &mut Ui, track: &Track, lyrics: &Lyrics, under: &Under, instead: bool, area: Rect) {
         let size = [21.0, 26.0, 32.0][self.settings.get(SIZE)];
-        self.scroll(ui, area, ("lyrics", &track.id), |app, ui| {
-            // Room for the first and the last line to be in the middle.
-            let room = if synced { area.height() * 0.4 } else { 8.0 };
-            ui.add_space(room);
-            for (i, l) in lyrics.lines.iter().enumerate() {
-                let pause = l.text.is_empty();
-                let (text, font) = if pause && synced { (NOTE, icon(size)) } else { (l.text.as_str(), bold(size)) };
-                let text = wrapped(ui, ui.available_width() - 48.0, usize::MAX, text, font, Color32::PLACEHOLDER);
-                let (_, rect) = ui.allocate_space(vec2(ui.available_width(), text.size().y + size * 0.55));
-                if follow && i == sung.unwrap_or(0) && app.followed != Some(i) {
-                    app.followed = Some(i);
-                    ui.scroll_to_rect_animation(rect, Some(egui::Align::Center), egui::style::ScrollAnimation::duration(0.45));
+        let font = [regular, semibold, bold][self.settings.get(WEIGHT)];
+        self.scroll(ui, area, ("lyrics", &track.id), |_, ui| {
+            ui.add_space(8.0);
+            for (i, l) in lyrics.lines.iter().enumerate().filter(|(_, l)| !l.instrumental) {
+                let latin = under.latin[i].map(|l| l.text());
+                let (text, latin) = if instead { (latin.unwrap_or(&l.text), None) } else { (l.text.as_str(), latin) };
+                let small = |t| (t, regular(size * 0.62), DIM);
+                for (text, font, color) in [Some((text, font(size), TEXT.gamma_multiply(0.92))), latin.map(small), under.translated[i].map(small)].into_iter().flatten() {
+                    let mut job = crate::bidi::job(text, font, color);
+                    job.wrap.max_width = ui.available_width() - 48.0;
+                    let text = ui.painter().layout_job(job);
+                    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), text.size().y + 3.0));
+                    let left = if crate::bidi::rtl_base(&l.text) { rect.right() - 24.0 - text.size().x } else { rect.left() + 24.0 };
+                    ui.painter().galley(pos2(left, rect.top()), text, color);
                 }
-                if !ui.is_rect_visible(rect) {
-                    continue;
-                }
-                let lit = ui.ctx().animate_bool_with_time(ui.scope_id().with(("line", i)), sung == Some(i), 0.25);
-                // They fade towards the edges, the background being no one color.
-                let edge = (((rect.top() - area.top()).min(area.bottom() - rect.bottom()) + 24.0) / 40.0).clamp(0.0, 1.0);
-                let color = TEXT.gamma_multiply(edge * if synced { 0.38 + 0.62 * lit } else { 0.92 });
-                let color = if synced { tap(ui, rect, i, if pause { "Instrumental" } else { &l.text }, color) } else { (false, color) };
-                ui.painter().galley(pos2(rect.left() + 24.0, rect.center().y - text.size().y / 2.0), text, color.1);
-                if color.0 {
-                    // Shown there at once, before the player says so.
-                    s.position = l.start;
-                    app.held = f64::MIN;
-                    app.player.send(Cmd::Seek(l.start));
-                }
+                ui.add_space(size * 0.5);
             }
-            let (_, credit) = ui.allocate_space(vec2(ui.available_width(), 40.0));
-            line(ui, credit.left_center() + vec2(24.0, 0.0), 300.0, &format!("Lyrics from {}", lyrics.source), regular(13.0), DIM);
-            ui.add_space(room);
         });
     }
 
@@ -1139,6 +1256,7 @@ impl App {
         let player = self.player.clone();
         let mut s = player.state();
         self.tune(&ctx, &s);
+        self.karaoke.release_hidden(ctx.cumulative_pass_nr());
 
         // `YTM_TEST_QUERY`: the first song found plays by itself.
         if s.queue.is_empty() && !s.results.songs.is_empty() && std::env::var_os("YTM_TEST_QUERY").is_some() {
@@ -1156,9 +1274,7 @@ impl App {
 
         let track = s.current().cloned();
         let now = track.as_ref().map(|t| t.id.clone());
-        if self.now != now {
-            (self.now, self.followed, self.held) = (now, None, f64::MIN);
-        }
+        self.now = now;
         let up = ctx.animate_bool_with_time_and_easing(Id::unique("open"), self.open && track.is_some(), 0.28, egui::emath::easing::cubic_out);
         if up < 1.0 {
             self.backdrop(ui, screen, screen, false);
@@ -1209,10 +1325,57 @@ impl App {
     }
 }
 
+/// What goes under each line: the lyrics' own where they bring them, else the translator's.
+struct Under<'a> {
+    latin: Vec<Option<karaoke::Roman<'a>>>,
+    translated: Vec<Option<&'a str>>,
+}
+
+impl<'a> Under<'a> {
+    fn new(lyrics: &'a Lyrics, extras: Option<&'a Extras>, target: Option<&str>, latin: bool) -> Self {
+        use karaoke::Roman;
+        let base = |lang: &str| lang.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+        let (mut under, lines) = (Self { latin: vec![], translated: vec![] }, lyrics.lines.iter().enumerate());
+        for (i, l) in lines {
+            let new = |t: &&str| !l.instrumental && !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case(l.text.trim());
+            let own = l.romanization.as_deref().filter(new).map(|r| if l.timed_roman.is_empty() { Roman::Text(r) } else { Roman::Timed(&l.timed_roman, r) });
+            let found = || extras?.roman.get(i)?.as_deref().filter(new).map(Roman::Text);
+            under.latin.push(if latin { own.or_else(found) } else { None });
+            let own = target.and_then(|target| l.translations.iter().find(|(lang, _)| base(lang) == base(target))).map(|(_, t)| t.as_str());
+            under.translated.push(own.or_else(|| target.and(extras)?.trans.get(i)?.as_deref()).filter(new));
+        }
+        under
+    }
+}
+
+/// The lyrics' clock: the song's position without the small steps back it's given with.
+#[derive(Default)]
+struct Clock {
+    shown: f64,
+    at: f64,
+    playing: bool,
+}
+
+impl Clock {
+    fn tick(&mut self, position: f64, playing: bool, now: f64) -> f64 {
+        let dt = (now - self.at).max(0.0);
+        let runs = self.shown + dt;
+        let off = position - runs;
+        self.shown = if playing && self.playing && off.abs() < 0.25 {
+            // Eased towards the player's, never backwards.
+            (runs + off * (dt * 6.0).min(1.0)).max(self.shown)
+        } else {
+            position
+        };
+        (self.at, self.playing) = (now, playing);
+        self.shown
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lyrics::{Line, Lyrics};
+    use crate::lyrics::{Line, Part};
     use crate::pages::Found;
     use egui::{Event, PointerButton, TouchDeviceId, TouchId, TouchPhase};
 
@@ -1322,47 +1485,70 @@ mod tests {
         assert!(!phone.app.open);
     }
 
+    fn lyrics(provider: Provider, sync: Sync, lines: Vec<Line>) -> Lyrics {
+        Lyrics { lines, sync, provider, language: None, songwriters: vec![], unison: None }
+    }
+
     /// The lyrics follow the song, and a line tapped is played from. Plain ones do neither.
     #[test]
     fn lyrics_follow_and_seek() {
         let mut phone = Phone::new();
         phone.app.player.send(Cmd::Play(vec![song("one")], 0));
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let lines = (0..40).map(|i| Line { start: f64::from(i) * 5.0, text: format!("line {i}") }).collect();
-        phone.app.player.state().lyrics.insert("one".into(), Some(Ok(Some(Lyrics { lines, synced: true, source: "" }.into()))));
+        let words = |i: i32| (0..2).map(|w| Part { start: i * 5000 + w * 2000, dur: 2000, text: format!("word{w} "), bg: false }).collect();
+        let lines = |timed: i32| (0..40).map(|i| Line { start: i * 5000 * timed, dur: 4500 * timed, text: "word0 word1".into(), parts: if timed == 1 { words(i) } else { vec![] }, ..Default::default() }).collect::<Vec<_>>();
+        let sources = vec![lyrics(Provider::LrclibWord, Sync::Word, lines(1)), lyrics(Provider::LrclibPlain, Sync::None, lines(0))];
+        phone.app.player.state().lyrics.insert("one".into(), Some(Ok(sources.into())));
         phone.app.open = true;
         // Lyrics is between Radio and Up next.
         phone.tap(pos2(253.0, 852.0 - 34.0));
         assert!(phone.app.view == View::Lyrics);
-        phone.app.player.send(Cmd::Seek(100.0));
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        for _ in 0..60 {
-            phone.frame(vec![]);
-        }
-        assert_eq!(phone.app.followed, Some(20));
-        // The line sung is in the middle; the one under it is the next.
-        let middle = pos2(150.0, (TOP + 852.0 - CONTROLS_LOW + 12.0) / 2.0);
-        phone.tap(middle + vec2(0.0, 48.0));
-        let at = phone.app.player.state().position;
-        assert!((at - 105.0).abs() < 1.0, "seeked to {at}");
-        // Closed, and open again further into the song.
-        phone.app.open = false;
-        for _ in 0..30 {
-            phone.frame(vec![]);
-        }
-        phone.app.player.send(Cmd::Seek(150.0));
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        phone.app.open = true;
-        for _ in 0..60 {
-            phone.frame(vec![]);
-        }
-        phone.tap(middle + vec2(0.0, 48.0));
-        let at = phone.app.player.state().position;
-        assert!((at - 155.0).abs() < 1.0, "seeked to {at}");
-        phone.app.settings.set(TIMING, 1);
-        phone.frame(vec![]);
-        phone.tap(middle);
-        assert!((phone.app.player.state().position - at).abs() < 3.0);
+        let seek = |phone: &mut Phone, to| {
+            phone.app.player.send(Cmd::Seek(to));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            for _ in 0..80 {
+                phone.frame(vec![]);
+            }
+        };
+        let at = |phone: &Phone| phone.app.player.state().position;
+        seek(&mut phone, 100.0);
+        // The line sung sits a little over a third down; a tap there starts it again.
+        let sung = pos2(80.0, TOP + (852.0 - CONTROLS_LOW + 12.0 - TOP) * 0.37);
+        phone.tap(sung);
+        assert!((at(&phone) - 100.0).abs() < 1.0, "sought to {}", at(&phone));
+        // Scrolled up, and one further on tapped.
+        phone.swipe(sung + vec2(0.0, 160.0), sung);
+        phone.tap(sung);
+        let further = at(&phone);
+        assert!(further > 104.0 && further < 130.0, "sought to {further}");
+        // The next source, at the top, has no times: nothing to seek to.
+        phone.tap(pos2(393.0 / 2.0, 28.0));
+        assert_eq!(phone.app.picked["one"], Provider::LrclibPlain);
+        phone.tap(sung);
+        assert!((at(&phone) - further).abs() < 3.0);
+    }
+
+    #[test]
+    fn whats_under_a_line_is_its_own_first() {
+        let own = Line { text: "愛".into(), romanization: Some("ai".into()), translations: vec![("en-US".into(), "love".into())], ..Default::default() };
+        let l = lyrics(Provider::UnisonRich, Sync::Line, vec![own, Line { text: "夢".into(), ..Default::default() }, Line { text: "la".into(), ..Default::default() }]);
+        let extras = Extras { roman: ["x", "yume", "la"].map(|t| Some(t.into())).into(), trans: ["y", "dream", "la"].map(|t| Some(t.into())).into() };
+        let under = Under::new(&l, Some(&extras), Some("en"), true);
+        assert_eq!(under.translated, [Some("love"), Some("dream"), None]);
+        assert_eq!(under.latin.iter().map(|l| l.map(|l| l.text())).collect::<Vec<_>>(), [Some("ai"), Some("yume"), None]);
+        let off = Under::new(&l, Some(&extras), None, false);
+        assert!(off.latin.iter().all(Option::is_none) && off.translated == [None; 3]);
+    }
+
+    #[test]
+    fn the_clock_never_steps_back() {
+        let mut c = Clock::default();
+        assert_eq!(c.tick(10.0, true, 1.0), 10.0);
+        let next = c.tick(10.05, true, 1.1);
+        assert!(next > 10.05 && next <= 10.1, "{next}");
+        assert!(c.tick(9.95, true, 1.1) >= next);
+        assert_eq!(c.tick(50.0, true, 1.2), 50.0);
+        assert_eq!(c.tick(49.9, false, 1.3), 49.9);
     }
 
     #[test]

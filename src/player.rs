@@ -11,6 +11,7 @@ use crate::output::{self, Snapshot};
 use crate::art::{self, Art};
 use crate::login;
 use crate::lyrics::Lyrics;
+use crate::translate::Extras;
 use crate::pages::{self, Browse, Found, Page, Rating};
 use crate::yt::{Api, Source, Track, sized};
 
@@ -41,9 +42,13 @@ pub enum Cmd {
     Rate(Rating),
     /// A song's rating as YouTube has it, and why when a new one didn't take.
     Rated(String, Rating, Option<String>),
-    /// Look up a song's lyrics; it's so many seconds long.
-    Lyrics(Track, f64),
-    Sung(String, Result<Option<Lyrics>, String>),
+    /// Look up a song's lyrics; it's so many seconds long. On NetEase too, if so.
+    Lyrics(Track, f64, bool),
+    Sung(String, Result<Vec<Lyrics>, String>),
+    /// Look up a translation into a language, if there is one, and the Latin letters, to keep
+    /// under a name.
+    Extras(String, Vec<String>, Option<String>, Option<&'static str>, bool),
+    Extra(String, Extras),
     /// Load a page, again when it's there already.
     Open(Browse),
     /// Load what comes after a page.
@@ -109,8 +114,10 @@ pub struct State {
     pub signed_in: bool,
     /// How the account rated the songs played, by ID.
     pub ratings: HashMap<String, Rating>,
-    /// Lyrics by song: `None` while on their way, `Ok(None)` when it has none.
-    pub lyrics: HashMap<String, Option<Result<Option<Arc<Lyrics>>, String>>>,
+    /// Lyrics by song, from every source that has them: `None` while on their way.
+    pub lyrics: HashMap<String, Option<Result<Arc<Vec<Lyrics>>, String>>>,
+    /// Translations by the name they were asked for under: `None` while on their way.
+    pub extras: HashMap<String, Option<Arc<Extras>>>,
     /// The sign-in page is open, or its session is being checked.
     pub signing_in: bool,
     /// Covers by address; `None` while on their way or when they failed.
@@ -402,15 +409,26 @@ impl Engine {
                 }
                 s.note = why.or(s.note.take());
             }
-            Cmd::Lyrics(track, length) => {
+            Cmd::Lyrics(track, length, netease) => {
                 self.state.lock().unwrap().lyrics.insert(track.id.clone(), None);
                 let (api, tx) = (self.api.clone(), self.tx.clone());
                 tokio::spawn(async move {
-                    let lyrics = api.lyrics(&track, length).await.map_err(|e| message(&e));
+                    let lyrics = api.lyrics(&track, length, netease).await.map_err(|e| message(&e));
                     let _ = tx.send(Cmd::Sung(track.id, lyrics));
                 });
             }
-            Cmd::Sung(id, lyrics) => _ = self.state.lock().unwrap().lyrics.insert(id, Some(lyrics.map(|l| l.map(Arc::new)))),
+            Cmd::Sung(id, lyrics) => _ = self.state.lock().unwrap().lyrics.insert(id, Some(lyrics.map(Arc::new))),
+            Cmd::Extras(name, lines, lang, target, romanize) => {
+                self.state.lock().unwrap().extras.insert(name.clone(), None);
+                let (api, tx) = (self.api.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    // The lyrics stay as they are without them.
+                    let extras = api.extras(&lines, lang.as_deref(), target, romanize).await;
+                    let extras = extras.inspect_err(|e| log::warn!("translation: {e:#}")).unwrap_or_default();
+                    let _ = tx.send(Cmd::Extra(name, extras));
+                });
+            }
+            Cmd::Extra(name, extras) => _ = self.state.lock().unwrap().extras.insert(name, Some(Arc::new(extras))),
             Cmd::Toggle => {
                 let s = self.state.lock().unwrap();
                 let (index, idle) = (s.index, s.error.is_some() && !s.loading);

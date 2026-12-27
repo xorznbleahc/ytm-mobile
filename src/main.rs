@@ -2,6 +2,8 @@
 
 mod account;
 mod art;
+#[allow(dead_code)] // Taken whole from Aeri.
+mod bidi;
 mod jsc;
 mod login;
 mod lyrics;
@@ -10,6 +12,7 @@ mod pages;
 mod player;
 mod settings;
 mod shader;
+mod translate;
 mod tv;
 mod ui;
 mod yt;

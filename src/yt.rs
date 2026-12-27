@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::account::{self, Session};
 use crate::lyrics::{self, Lyrics};
 use crate::pages::{self, Browse, Found, Items, LIBRARY, Page, Rating, Shelf};
+use crate::translate::{self, Extras};
 use crate::{jsc, login, tv};
 
 const ORIGIN: &str = "https://music.youtube.com";
@@ -214,15 +215,18 @@ impl Api {
         Ok(songs)
     }
 
-    /// A song's lyrics, with times when there are any; `length` in seconds tells it from
-    /// other versions.
-    pub async fn lyrics(&self, track: &Track, length: f64) -> anyhow::Result<Option<Lyrics>> {
-        let (own, lrclib) = tokio::join!(self.own_lyrics(&track.id, length), self.lrclib(track, length));
-        let failed = own.is_err() || lrclib.is_err();
-        let found = [own, lrclib].into_iter().flat_map(|l| l.inspect_err(|e| log::warn!("lyrics: {e:#}")).unwrap_or_default()).collect();
-        let best = lyrics::best(found);
-        anyhow::ensure!(best.is_some() || !failed, "The lyrics didn't load. Check your internet and try again.");
-        Ok(best)
+    /// A song's lyrics from every source, the best first; `length` in seconds tells it from
+    /// other versions. NetEase is asked only with `netease`.
+    pub async fn lyrics(&self, track: &Track, length: f64, netease: bool) -> anyhow::Result<Vec<Lyrics>> {
+        let q = lyrics::Query { video_id: &track.id, title: &track.title, artists: &track.artists, length };
+        let (found, all) = lyrics::fetch(&self.http, &q, netease, self.own_lyrics(&track.id, length)).await;
+        anyhow::ensure!(all || !found.is_empty(), "The lyrics didn't load. Check your internet and try again.");
+        Ok(found)
+    }
+
+    /// What goes under each line: see `translate::extras`.
+    pub async fn extras(&self, lines: &[String], lang: Option<&str>, target: Option<&str>, romanize: bool) -> anyhow::Result<Extras> {
+        translate::extras(&self.http, lines, lang, target, romanize).await
     }
 
     async fn own_lyrics(&self, id: &str, length: f64) -> anyhow::Result<Vec<Lyrics>> {
@@ -232,7 +236,12 @@ impl Api {
         let Some(page) = tabs.iter().filter_map(|t| t["tabRenderer"]["endpoint"]["browseEndpoint"]["browseId"].as_str()).find(|id| id.starts_with("MPLY")) else { return Ok(vec![]) };
         let (plain, timed) = tokio::join!(self.ask("browse", json!({"browseId": page}), false), self.timed_lyrics(page));
         let timed = timed.inspect_err(|e| log::warn!("timed lyrics: {e:#}")).unwrap_or_default();
-        Ok(lyrics::from_youtube(&plain?, &timed, length))
+        let text: String = arr(&plain?["contents"]["sectionListRenderer"]["contents"])
+            .iter()
+            .flat_map(|s| arr(&s["musicDescriptionShelfRenderer"]["description"]["runs"]))
+            .filter_map(|r| r["text"].as_str())
+            .collect();
+        Ok(lyrics::from_youtube(&text, &timed, (length * 1000.0) as i32))
     }
 
     /// A Lyrics tab as YouTube Music's Android app gets it, the one that has the times.
@@ -254,14 +263,6 @@ impl Api {
             return Ok(Value::Null);
         }
         Ok(answer.error_for_status()?.json().await?)
-    }
-
-    async fn lrclib(&self, track: &Track, length: f64) -> anyhow::Result<Vec<Lyrics>> {
-        let (title, artist) = lyrics::bare(&track.title, &track.artists);
-        let request = self.http.get("https://lrclib.net/api/search").query(&[("track_name", title), ("artist_name", artist)]);
-        // It asks apps to say who they are.
-        let answer = request.header("User-Agent", concat!("YTM Mobile/", env!("CARGO_PKG_VERSION"))).send().await?.error_for_status()?;
-        Ok(lyrics::from_lrclib(&answer.json().await?, length))
     }
 
     pub async fn rating(&self, id: &str) -> anyhow::Result<Rating> {
@@ -481,14 +482,16 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn finds_real_lyrics() {
+        use crate::lyrics::{Provider, Sync};
         let api = Api::new().unwrap();
         let song = api.search("daft punk one more time").await.unwrap().songs[0].clone();
         let length = f64::from(song.duration.unwrap());
-        let (own, lrclib) = (api.own_lyrics(&song.id, length).await.unwrap(), api.lrclib(&song, length).await.unwrap());
-        for found in [&own, &lrclib] {
-            assert!(found.iter().any(|l| l.synced && l.lines.len() > 20), "{own:?} {lrclib:?}");
+        let found = api.lyrics(&song, length, true).await.unwrap();
+        println!("{:?}", found.iter().map(|l| (l.provider, l.sync, l.lines.len())).collect::<Vec<_>>());
+        for wanted in [Provider::LrclibWord, Provider::LrclibSynced, Provider::YoutubeSynced] {
+            assert!(found.iter().any(|l| l.provider == wanted && l.lines.len() > 20), "{wanted:?}");
         }
-        assert_eq!(api.lyrics(&song, length).await.unwrap().as_ref(), own.first());
+        assert_eq!(found[0].sync, Sync::Word);
     }
 
     /// Every kind of page, reached the way a finger would.
