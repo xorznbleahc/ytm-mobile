@@ -11,7 +11,7 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{AnyThread, MainThreadMarker, msg_send};
+use objc2::{AnyThread, MainThreadMarker, class, msg_send};
 use objc2_avf_audio::*;
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSData, NSMutableDictionary, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSString};
@@ -57,6 +57,9 @@ pub fn init(tx: UnboundedSender<Cmd>, ctx: egui::Context) {
     if let Ok(query) = std::env::var("YTM_TEST_QUERY") {
         type_in(query);
     }
+    if let Some(after) = std::env::var("YTM_TEST_SIDEWAYS").ok().and_then(|s| s.parse().ok()) {
+        turn(after);
+    }
     // SAFETY: plain calls on the main thread, with the types Apple documents.
     unsafe {
         let session = AVAudioSession::sharedInstance();
@@ -83,7 +86,10 @@ pub fn init(tx: UnboundedSender<Cmd>, ctx: egui::Context) {
                 }
             });
         }
-        observe(UIApplicationDidEnterBackgroundNotification, |_| HIDDEN.store(true, Relaxed));
+        observe(UIApplicationDidEnterBackgroundNotification, |_| {
+            HIDDEN.store(true, Relaxed);
+            super::reel::stop();
+        });
         observe(UIApplicationWillEnterForegroundNotification, move |_| {
             HIDDEN.store(false, Relaxed);
             ctx.request_repaint();
@@ -128,6 +134,25 @@ fn type_in(text: String) {
                 }
             });
         }
+    });
+}
+
+/// For `ios/try.sh`: `after` so many seconds, turns the screen as if the phone were turned.
+fn turn(after: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(after));
+        DispatchQueue::main().exec_async(|| {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            // SAFETY: on the main thread, with the types Apple documents; from iOS 16 on.
+            unsafe {
+                let window: Option<Retained<AnyObject>> = msg_send![&UIApplication::sharedApplication(mtm), keyWindow];
+                let Some(window) = window else { return log::error!("no window to turn") };
+                let scene: Retained<AnyObject> = msg_send![&window, windowScene];
+                // `UIInterfaceOrientationMaskLandscapeRight`.
+                let to: Retained<AnyObject> = msg_send![msg_send![class!(UIWindowSceneGeometryPreferencesIOS), alloc], initWithInterfaceOrientations: 8usize];
+                let _: () = msg_send![&scene, requestGeometryUpdateWithPreferences: &*to, errorHandler: std::ptr::null::<AnyObject>()];
+            }
+        });
     });
 }
 
@@ -194,6 +219,14 @@ pub fn describe(track: &Track) {
     *TOLD.lock().unwrap() = None;
     on_deck(move |d, _| {
         *d = Deck { track, ..Default::default() };
+        d.show();
+    });
+}
+
+/// How long what plays is, where that isn't the song as it's listed.
+pub fn length(seconds: f64) {
+    on_deck(move |d, _| {
+        d.track.duration = Some(seconds as u32);
         d.show();
     });
 }

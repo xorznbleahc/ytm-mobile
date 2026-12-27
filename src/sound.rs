@@ -648,6 +648,16 @@ fn wake() {
     }
 }
 
+/// `snapshot`, asked for on another thread, may have paused the device between `wake` and the
+/// song being there to play.
+fn keep_on() {
+    if let Some(d) = &*DEVICE.lock().unwrap()
+        && let Err(e) = d.play()
+    {
+        log::warn!("sound device: {e}");
+    }
+}
+
 impl Engine {
     /// Have a song worked out on a thread of its own, as `voice` plays it. With `lead`, the
     /// silence it starts with is left out.
@@ -730,6 +740,7 @@ pub fn load(load: u64, source: &Source, at: f64, volume: f32) {
         m.done.extend(m.now.replace(voice));
         (m.playing, m.told) = (true, false);
     });
+    keep_on();
     // `ios/try.sh` looks for this line.
     log::info!("starting song {load}{}", output::place());
 }
@@ -750,6 +761,7 @@ pub fn queue(next: Option<(u64, &Source, f32)>) {
 pub fn resume() {
     wake();
     with(|e| e.mixer.playing = true);
+    keep_on();
 }
 
 /// Whether it was playing.
@@ -796,17 +808,13 @@ pub fn volume(now: Option<f32>, next: Option<f32>) {
 
 /// What's playing. Asked for often: it also sees to the device.
 pub fn snapshot() -> Snapshot {
-    let Some((mut now, done, silent)) = with(|e| {
-        let m = &mut e.mixer;
-        (m.snapshot(), std::mem::replace(&mut m.done, Vec::with_capacity(16)), !m.playing && m.level == 0.0)
-    }) else {
-        return Snapshot::default();
-    };
-    now.position = (now.position - output::latency() * f64::from(now.speed)).max(0.0);
-    drop(done);
-    if silent {
+    let silent = || with(|e| !e.mixer.playing && e.mixer.level == 0.0) == Some(true);
+    drop(with(|e| std::mem::replace(&mut e.mixer.done, Vec::with_capacity(16))));
+    if silent() {
         // Paused, the phone may put the app to sleep.
         if let Some(d) = &*DEVICE.lock().unwrap()
+            // Still: a song may have started meanwhile.
+            && silent()
             && let Err(e) = d.pause()
         {
             log::warn!("sound device: {e}");
@@ -814,6 +822,13 @@ pub fn snapshot() -> Snapshot {
     } else if BROKEN.load(Relaxed) {
         wake();
     }
+    peek()
+}
+
+/// What's playing, and nothing else: for the screens.
+pub fn peek() -> Snapshot {
+    let mut now = with(|e| e.mixer.snapshot()).unwrap_or_default();
+    now.position = (now.position - output::latency() * f64::from(now.speed)).max(0.0);
     now
 }
 
@@ -999,7 +1014,7 @@ mod tests {
         let [one, two] = ["daft punk one more time", "daft punk aerodynamic"].map(|name| {
             runtime.block_on(async {
                 let id = api.search(name).await.unwrap().songs[0].id.clone();
-                api.stream(&id, |_| ()).await.unwrap()
+                api.stream(&id, None, |_| ()).await.unwrap()
             })
         });
         let mut sound = with(|e| e.mixer.sound.clone()).unwrap();

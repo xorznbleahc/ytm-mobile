@@ -46,6 +46,20 @@ shot 4-list "$2"
 xcrun simctl launch "$phone" com.apple.Preferences
 sleep 35
 
+# A music video: its picture upright, then over the whole screen of a phone held sideways,
+# and again after a while in the background. Apple's test video shows its own time, to hold
+# against the song's.
+SIMCTL_CHILD_YTM_TEST_FILM="${audio%0}4/prog_index.m3u8" SIMCTL_CHILD_YTM_TEST_SIDEWAYS=28 start "$PWD/$2/video.txt" "$audio/prog_index.m3u8" 1
+sleep 24
+shot 6-video "$2"
+sleep 6
+shot 7-sideways "$2"
+xcrun simctl launch "$phone" com.apple.Preferences
+sleep 10
+xcrun simctl launch "$phone" "$id"
+sleep 5
+shot 8-video-back "$2"
+
 # YouTube's player script solved by the phone's JavaScript, then Google's sign-in page.
 SIMCTL_CHILD_YTM_TEST_SIGN_IN=1 xcrun simctl launch --terminate-running-process --stderr="$PWD/$2/sign-in.txt" "$phone" "$id"
 for _ in $(seq 60); do
@@ -55,9 +69,11 @@ done
 sleep 12
 shot 5-sign-in "$2"
 
-grep ytm_mobile "$2/playlist.txt" "$2/short.txt" "$2/sign-in.txt" || true
+grep ytm_mobile "$2/playlist.txt" "$2/short.txt" "$2/video.txt" "$2/sign-in.txt" || true
 grep -q "keyboard up" "$2/playlist.txt"
 grep -q "playing in the background" "$2/playlist.txt"
 test "$(grep -c "\(starting\|went on to\) song .* in the background" "$2/short.txt")" -ge 2
+grep -q "picture [0-9]*x[0-9]*" "$2/video.txt"
+grep -q "playing in the background" "$2/video.txt"
 grep -q "player solves" "$2/sign-in.txt"
 grep -q "sign-in page shown" "$2/sign-in.txt"

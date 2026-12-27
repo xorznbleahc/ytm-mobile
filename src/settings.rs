@@ -93,6 +93,12 @@ settings! {
     DISLIKE = "dislike_button", "Dislike button in the player", "", Switch, ONOFF, 1;
     DISLIKE_SKIPS = "dislike_skips", "Dislike skips to the next song", "Once YouTube Music has taken the dislike.", Switch, ONOFF, 0;
 
+    PLAY_SONGS = "play_songs", "Play songs, not music videos", "An official music video plays as its song, the album recording, when YouTube Music has one: no intros, skits or video-only edits. Lists still show what they hold.", Switch, ONOFF, 1;
+    SHOW_VIDEOS = "show_video", "Show music videos", "Music videos play as moving video, with their own sound and no lyrics. Turned off while songs play in their place, songs have no Song and Video switch in Now playing; music videos keep theirs.", Switch, ONOFF, 1;
+    VIDEO_QUALITY = "video_quality", "Video quality", "Music videos play this sharp, or as close below it as the video comes. Sharper takes more data and battery.", Pick, &["360p", "480p", "720p", "1080p"], 2;
+    SEARCH_NO_VIDEOS = "hide_search_videos", "Hide videos in search", "Only songs, albums, artists and playlists in search results.", Switch, ONOFF, 0;
+    HOME_VIDEOS = "home_videos", "Show music videos on Home", "Include music video shelves and videos in your Home feed instead of hiding them.", Switch, ONOFF, 0;
+
     ACCENT = "accent", "Accent color", "", Colors, &["From the cover", "Red", "Orange", "Green", "Blue", "Purple", "Pink"], 0;
 
     FONT = "font", "Font", "", Pick, &["Inter", "Figtree", "DM Sans"], 0;
@@ -113,6 +119,9 @@ settings! {
 pub const SPEEDS: [f32; 9] = [0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
 /// The background's, of its own.
 pub const DRIFTS: [f64; 7] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
+
+/// How sharp music videos play, in lines.
+pub const HEIGHTS: [u32; 4] = [360, 480, 720, 1080];
 
 const LANGUAGE_NAMES: [&str; 13] = ["Off", "English", "Filipino", "Spanish", "Portuguese", "French", "German", "Italian", "Indonesian", "Vietnamese", "Japanese", "Korean", "Chinese"];
 /// The languages after "Off", as translators call them.
@@ -278,7 +287,7 @@ impl Settings {
 
     /// What decides which songs show.
     pub fn same_songs(&self, other: &Self) -> bool {
-        let what = |s: &Self| (s.get(EXPLICIT), s.get(RESTRICTED), s.get(COUNTRY));
+        let what = |s: &Self| (s.get(EXPLICIT), s.get(RESTRICTED), s.get(COUNTRY), s.get(HOME_VIDEOS));
         what(self) == what(other) && self.hidden_artists == other.hidden_artists && self.hidden_songs == other.hidden_songs
     }
 }

@@ -4,7 +4,8 @@
 
 use serde_json::Value;
 
-use crate::settings::Settings;
+use crate::settings::{HOME_VIDEOS, Settings};
+use crate::versions::moving;
 use crate::yt::{Track, arr};
 
 pub const HOME: &str = "FEmusic_home";
@@ -163,10 +164,23 @@ pub fn library(v: &Value) -> Option<Page> {
     Some(Page { tracks, shelves, more: continuation(list).or_else(|| last_token(&items)), ..Default::default() })
 }
 
-/// Take the songs and artists Settings hides out of a page.
+/// Take the songs and artists Settings hides out of a page, and the videos out of Home.
 pub fn hide(page: &mut Page, settings: &Settings) {
     page.tracks.retain(|t| !settings.hides(t));
     hide_shelves(&mut page.shelves, settings);
+    if page.kind == Kind::Home && !settings.on(HOME_VIDEOS) {
+        page.shelves.retain_mut(|s| match &mut s.items {
+            Items::Songs(songs) => {
+                songs.retain(|t| !t.video);
+                !songs.is_empty()
+            }
+            Items::Cards(cards) | Items::Grid(cards) => {
+                cards.retain(|c| !matches!(&c.target, Target::Song(t) if t.video));
+                !cards.is_empty()
+            }
+            Items::Links(_) => true,
+        });
+    }
 }
 
 pub fn hide_shelves(shelves: &mut Vec<Shelf>, settings: &Settings) {
@@ -321,29 +335,37 @@ fn links(items: &Value) -> Vec<Link> {
     arr(items).iter().filter_map(link).collect()
 }
 
+/// The queue in the answer about what plays after a song.
+pub fn panel(v: &Value) -> &[Value] {
+    arr(&v["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["musicQueueRenderer"]["content"]["playlistPanelRenderer"]["contents"])
+}
+
 /// The songs of a song's radio, itself the first.
 pub fn radio(v: &Value) -> Vec<Track> {
-    let panel = &v["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["musicQueueRenderer"]["content"]["playlistPanelRenderer"];
-    arr(&panel["contents"])
-        .iter()
-        .filter_map(|i| {
-            let r = if i["playlistPanelVideoWrapperRenderer"].is_object() { &i["playlistPanelVideoWrapperRenderer"]["primaryRenderer"] } else { i };
-            let r = &r["playlistPanelVideoRenderer"];
-            let runs = || arr(&r["longBylineText"]["runs"]).iter();
-            let named: Vec<&str> = runs().filter(|run| opens(run, "ARTIST").is_some()).filter_map(|run| run["text"].as_str()).collect();
-            Some(Track {
-                id: r["videoId"].as_str()?.to_owned(),
-                title: text(&r["title"])?,
-                artists: if named.is_empty() { runs().next().and_then(|run| run["text"].as_str()).unwrap_or_default().to_owned() } else { named.join(", ") },
-                artist_id: runs().find_map(|run| opens(run, "ARTIST")),
-                album: runs().find(|run| opens(run, "ALBUM").is_some()).and_then(|run| run["text"].as_str()).map(str::to_owned),
-                duration: text(&r["lengthText"]).as_deref().and_then(seconds),
-                cover: arr(&r["thumbnail"]["thumbnails"]).last().and_then(|t| t["url"].as_str()).map(str::to_owned),
-                explicit: explicit(r),
-                plays: None,
-            })
-        })
-        .collect()
+    let own = |i: &Value| {
+        let r = if i["playlistPanelVideoWrapperRenderer"].is_object() { &i["playlistPanelVideoWrapperRenderer"]["primaryRenderer"] } else { i };
+        panel_song(&r["playlistPanelVideoRenderer"])
+    };
+    panel(v).iter().filter_map(own).collect()
+}
+
+pub fn panel_song(r: &Value) -> Option<Track> {
+    let runs = || arr(&r["longBylineText"]["runs"]).iter();
+    let named: Vec<&str> = runs().filter(|run| opens(run, "ARTIST").is_some()).filter_map(|run| run["text"].as_str()).collect();
+    let (video, official) = moving(&[&r["navigationEndpoint"]]);
+    Some(Track {
+        id: r["videoId"].as_str()?.to_owned(),
+        title: text(&r["title"])?,
+        artists: if named.is_empty() { runs().next().and_then(|run| run["text"].as_str()).unwrap_or_default().to_owned() } else { named.join(", ") },
+        artist_id: runs().find_map(|run| opens(run, "ARTIST")),
+        album: runs().find(|run| opens(run, "ALBUM").is_some()).and_then(|run| run["text"].as_str()).map(str::to_owned),
+        duration: text(&r["lengthText"]).as_deref().and_then(seconds),
+        cover: arr(&r["thumbnail"]["thumbnails"]).last().and_then(|t| t["url"].as_str()).map(str::to_owned),
+        explicit: explicit(r),
+        plays: None,
+        video,
+        official,
+    })
 }
 
 /// A channel of the signed-in Google account, with its library and likes.
@@ -432,12 +454,15 @@ fn card(title: String, subtitle: String, cover: Option<String>, nav: &Value, abo
     let target = if let Some(id) = nav["watchEndpoint"]["videoId"].as_str() {
         let named: Vec<&Value> = arr(&about["runs"]).iter().filter(|r| opens(r, "ARTIST").is_some()).collect();
         let artists = named.iter().filter_map(|r| r["text"].as_str()).collect::<Vec<_>>().join(", ");
+        let (video, official) = moving(&[nav]);
         Target::Song(Track {
             id: id.to_owned(),
             title: title.clone(),
             artists: if artists.is_empty() { subtitle.clone() } else { artists },
             artist_id: named.first().and_then(|r| opens(r, "ARTIST")),
             cover: cover.clone(),
+            video,
+            official,
             ..Default::default()
         })
     } else if let Some(id) = nav["watchPlaylistEndpoint"]["playlistId"].as_str() {
@@ -473,6 +498,7 @@ fn song(r: &Value) -> Option<Track> {
     let runs = || arr(&r["flexColumns"]).iter().flat_map(|c| arr(&c["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"]));
     let linked = runs().find(|run| opens(run, "ALBUM").is_some()).and_then(|run| run["text"].as_str());
     let plays = parts.iter().copied().chain(later.iter().map(String::as_str)).find(|p| counts(p)).map(str::to_owned);
+    let (video, official) = moving(&[&r["overlay"], &r["flexColumns"], &r["navigationEndpoint"]]);
     Some(Track {
         id,
         title,
@@ -483,6 +509,8 @@ fn song(r: &Value) -> Option<Track> {
         cover: cover(&r["thumbnail"]),
         plays,
         explicit: explicit(r),
+        video,
+        official,
     })
 }
 

@@ -19,6 +19,7 @@ const PALETTE: &str = "M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.6
 const SLIDERS: &str = "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4";
 const PAINTBRUSH: &str = "M14.622 17.897l-10.68-2.913M18.376 2.622a1 1 0 1 1 3.002 3.002L17.36 9.643a.5.5 0 0 0 0 .707l.944.944a2.41 2.41 0 0 1 0 3.408l-.944.944a.5.5 0 0 1-.707 0L8.354 7.348a.5.5 0 0 1 0-.707l.944-.944a2.41 2.41 0 0 1 3.408 0l.944.944a.5.5 0 0 0 .707 0zM9 8c-1.804 2.71-3.97 3.46-6.583 3.948a.507.507 0 0 0-.302.819l7.32 8.883a1 1 0 0 0 1.185.204C12.735 20.405 16 16.792 16 15";
 const WRENCH: &str = "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z";
+const CLAPPER: &str = "M7 3h10a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V7a4 4 0 0 1 4-4zM10 8.5v7l5.5-3.5z";
 const INFO: &str = "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0M12 16v-4M12 8h.01";
 
 enum Glyph {
@@ -87,6 +88,7 @@ const GROUPS: [(&str, &[Category]); 4] = [
                     ("Lyrics sources", &[Set(FIRST), Set(UNISON), Set(LRCLIB), Set(YOUTUBE), Set(NETEASE)]),
                 ],
             },
+            Category { title: "Music videos", glyph: Glyph::Outline(CLAPPER), sections: &[("", &[Set(SHOW_VIDEOS), Set(PLAY_SONGS), Set(VIDEO_QUALITY)]), ("In lists", &[Set(SEARCH_NO_VIDEOS), Set(HOME_VIDEOS)])] },
             Category {
                 title: "Content & ratings",
                 glyph: Glyph::Outline(SHIELD),
@@ -163,6 +165,8 @@ impl Row {
             Set(BRIGHTNESS | DIM_BRIGHT) => s.get(BACKDROP) != 2,
             Set(WAVE | GLOW | DELAY) => s.get(HIGHLIGHT) != 2,
             Set(CROSSFADE_LENGTH | CROSSFADE_STYLE | CROSSFADE_SKIPS) => s.on(CROSSFADE),
+            // Shown, they play as what they are.
+            Set(PLAY_SONGS) => !s.on(SHOW_VIDEOS),
             Set(ROOM) => s.get(REVERB) != 0,
             Self::Presets | Self::Bands | Set(NO_CLIP) => s.on(EQUALIZER),
             Set(EXTRA_SIZE) => s.get(TRANSLATION) != 0 || s.get(LATIN) != 0,

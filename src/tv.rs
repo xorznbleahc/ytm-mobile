@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::account::{Session, set_cookies};
 use crate::jsc::Player;
+use crate::versions::{Film, file_film};
 use crate::yt::{Source, arr, loudness};
 
 const ORIGIN: &str = "https://www.youtube.com";
@@ -29,11 +30,11 @@ const TVS: [(&str, &[(&str, &str)]); 2] = [
 
 /// Song `id`'s stream, once YouTube gives it out: `held` is told the seconds until then.
 /// Also the cookies Google replaced meanwhile.
-pub async fn stream(http: &reqwest::Client, session: &Session, player: &Player, id: &str, held: impl Fn(f64)) -> (anyhow::Result<Source>, Vec<String>) {
+pub async fn stream(http: &reqwest::Client, session: &Session, player: &Player, id: &str, height: Option<u32>, held: impl Fn(f64)) -> (anyhow::Result<Source>, Vec<String>) {
     let mut newer = Vec::new();
     let mut last = Err(anyhow::anyhow!("YouTube gave no audio for this song"));
     for (agent, device) in TVS {
-        last = one(http, session, player, id, agent, device, &held, &mut newer).await;
+        last = one(http, session, player, id, height, agent, device, &held, &mut newer).await;
         match &last {
             Ok(_) => break,
             Err(e) => log::info!("TV: {id}: {e:#}"),
@@ -43,7 +44,7 @@ pub async fn stream(http: &reqwest::Client, session: &Session, player: &Player, 
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn one(http: &reqwest::Client, session: &Session, player: &Player, id: &str, agent: &'static str, device: &[(&str, &str)], held: &impl Fn(f64), newer: &mut Vec<String>) -> anyhow::Result<Source> {
+async fn one(http: &reqwest::Client, session: &Session, player: &Player, id: &str, height: Option<u32>, agent: &'static str, device: &[(&str, &str)], held: &impl Fn(f64), newer: &mut Vec<String>) -> anyhow::Result<Source> {
     let mut client = json!({"clientName": "TVHTML5", "clientVersion": VERSION, "userAgent": agent, "hl": "en", "gl": "US", "visitorData": session.visitor});
     for (k, v) in device {
         client[*k] = json!(v);
@@ -72,6 +73,11 @@ async fn one(http: &reqwest::Client, session: &Session, player: &Player, id: &st
     anyhow::ensure!(status["status"] == "OK", "{}", status["reason"].as_str().unwrap_or("YouTube won't play this song"));
     let format = pick(&answer).context("YouTube gave no audio for this song")?;
     let url = address(player, format).await?;
+    let film = match height.and_then(|height| file_film(arr(&answer["streamingData"]["adaptiveFormats"]), height)) {
+        // The song plays without it all the same.
+        Some(f) => address(player, f).await.inspect_err(|e| log::warn!("TV: the picture of {id}: {e:#}")).ok().map(|url| Film { url, agent: Some(agent) }),
+        None => None,
+    };
 
     let ads = ads(&answer);
     anyhow::ensure!(ads <= LONGEST_WAIT, "YouTube holds this song back for {ads:.0} s");
@@ -83,7 +89,7 @@ async fn one(http: &reqwest::Client, session: &Session, player: &Player, id: &st
     }
     opens(http, &url, agent, format).await?;
     let length = format["approxDurationMs"].as_str().and_then(|d| d.parse::<f64>().ok()).map(|ms| ms / 1000.0);
-    Ok(Source { url, agent: Some(agent), length, loudness: loudness(&answer, format) })
+    Ok(Source { url, agent: Some(agent), length, loudness: loudness(&answer, format), film })
 }
 
 /// The best AAC without DRM that has an address.

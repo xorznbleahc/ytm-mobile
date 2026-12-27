@@ -12,17 +12,19 @@ use serde_json::{Value, json};
 
 use crate::account::{self, Session};
 use crate::lyrics::{self, Lyrics};
-use crate::pages::{self, Browse, Channel, Found, Items, LIBRARY, Page, Rating, Shelf};
-use crate::settings::{RESTRICTED, Settings};
+use crate::pages::{self, Browse, Channel, Found, Items, LIBRARY, Page, Rating, Shelf, Target};
+use crate::settings::{RESTRICTED, SEARCH_NO_VIDEOS, Settings};
 use crate::translate::{self, Extras};
+use crate::versions::{self, Film, Version};
 use crate::{jsc, login, tv};
 
 const ORIGIN: &str = "https://music.youtube.com";
 pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 /// Accepts YouTube's cookie consent, so signed-out requests get content, not a consent page.
 const CONSENT: &str = "SOCS=CAISAiAD";
-/// The search chips "Songs", "Albums" and "Artists" on music.youtube.com.
+/// The search chips "Songs", "Videos", "Albums" and "Artists" on music.youtube.com.
 const SONGS: &str = "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D";
+const VIDEOS: &str = "EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D";
 const ALBUMS: &str = "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D";
 const ARTISTS: &str = "EgWKAQIgAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D";
 const VISIONOS_VERSION: &str = "1.02";
@@ -43,11 +45,15 @@ pub struct Track {
     /// "13M plays", where YouTube says it.
     pub plays: Option<String>,
     pub explicit: bool,
+    /// It has a moving picture: a music video, or a listener's upload.
+    pub video: bool,
+    /// It's a song's official music video.
+    pub official: bool,
 }
 
 impl Track {
     pub fn to_json(&self) -> Value {
-        json!({"id": self.id, "title": self.title, "artists": self.artists, "artist_id": self.artist_id, "album": self.album, "duration": self.duration, "cover": self.cover, "explicit": self.explicit})
+        json!({"id": self.id, "title": self.title, "artists": self.artists, "artist_id": self.artist_id, "album": self.album, "duration": self.duration, "cover": self.cover, "explicit": self.explicit, "video": self.video, "official": self.official})
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
@@ -62,6 +68,8 @@ impl Track {
             cover: text("cover"),
             plays: None,
             explicit: v["explicit"] == true,
+            video: v["video"] == true,
+            official: v["official"] == true,
         })
     }
 }
@@ -76,6 +84,8 @@ pub struct Source {
     pub length: Option<f64>,
     /// In dB over the level YouTube plays songs at, where it says.
     pub loudness: Option<f32>,
+    /// Its moving picture, where that was asked for.
+    pub film: Option<Film>,
 }
 
 /// YouTube wants an account for this song, or on this connection.
@@ -208,13 +218,19 @@ impl Api {
             }
             async move { self.ask("search", body, false).await }
         };
-        let (songs, all, artists, albums) = tokio::join!(ask(Some(SONGS)), ask(None), ask(Some(ARTISTS)), ask(Some(ALBUMS)));
+        let no_videos = self.settings.lock().unwrap().on(SEARCH_NO_VIDEOS);
+        let videos = async { if no_videos { Ok(Value::Null) } else { ask(Some(VIDEOS)).await } };
+        let (songs, all, artists, albums, videos) = tokio::join!(ask(Some(SONGS)), ask(None), ask(Some(ARTISTS)), ask(Some(ALBUMS)), videos);
         // The songs are what's asked for; the rest shows when it's there.
         let rest = |answer: anyhow::Result<Value>| answer.inspect_err(|e| log::warn!("search: {e:#}")).unwrap_or_default();
         let (top, playlists) = pages::lead(&rest(all));
         let shelves = [("Artists", pages::cards(&rest(artists))), ("Albums", pages::cards(&rest(albums))), ("Playlists", playlists)];
         let shelves = shelves.into_iter().filter(|(_, cards)| !cards.is_empty()).map(|(title, cards)| Shelf { strap: None, title: title.into(), items: Items::Cards(cards) });
-        Ok(Found { top, songs: pages::songs(&songs?), shelves: shelves.collect() })
+        // Podcasts come among them.
+        let videos: Vec<Track> = pages::songs(&rest(videos)).into_iter().filter(|t| t.video).collect();
+        let videos = Some(videos).filter(|v| !v.is_empty()).map(|v| Shelf { strap: None, title: "Videos".into(), items: Items::Songs(v) });
+        let top = top.filter(|c| !(no_videos && matches!(&c.target, Target::Song(t) if t.video)));
+        Ok(Found { top, songs: pages::songs(&songs?), shelves: videos.into_iter().chain(shelves).collect() })
     }
 
     pub async fn page(&self, page: &Browse) -> anyhow::Result<Page> {
@@ -253,6 +269,31 @@ impl Api {
         let songs = pages::radio(&self.ask("next", body, true).await?);
         anyhow::ensure!(songs.len() > 1, "YouTube Music has no radio for this song");
         Ok(songs)
+    }
+
+    /// A song's music video, or a music video's song: YouTube's own pair where the account
+    /// gets those, else by a search, and only when it's a sure match.
+    pub async fn version(&self, track: &Track) -> anyhow::Result<Option<Version>> {
+        let body = json!({"videoId": track.id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true});
+        let after = self.ask("next", body, true).await?;
+        if let Some(pair) = versions::paired(&after, track) {
+            return Ok(Some(pair));
+        }
+        // A card says less of a song than its own answer does, such as its length.
+        let known = pages::radio(&after).into_iter().find(|t| t.id == track.id);
+        let track = &known.map_or_else(|| track.clone(), |t| Track { video: track.video, official: track.official, ..t });
+        let Some(query) = versions::query(track).filter(|_| track.duration.is_some()) else { return Ok(None) };
+        // Signed out: the account's search history is for what its listener looked for.
+        let find = |query: String, params: &str| {
+            let body = json!({"query": query, "params": params});
+            async move { anyhow::Ok(pages::songs(&self.ask("search", body, false).await?)) }
+        };
+        if track.video {
+            return Ok(versions::sure(track, find(query, SONGS).await?));
+        }
+        // Either way of asking misses some.
+        let (found, more) = tokio::join!(find(query.clone(), VIDEOS), find(format!("{query} official video"), VIDEOS));
+        Ok(versions::sure(track, [found?, more.unwrap_or_default()].concat()))
     }
 
     /// A song's lyrics from every source, the best first; `length` in seconds tells it from
@@ -383,36 +424,38 @@ impl Api {
     /// Where a song plays from: its HLS audio playlist (AAC, in the packed form Apple's
     /// player takes), or the plain AAC file when it has no playlist. Signed in, YouTube is
     /// asked as a TV where it refuses that; `held` is told how long it holds the song back.
-    pub async fn stream(&self, id: &str, held: impl Fn(f64)) -> anyhow::Result<Source> {
+    /// With `height`, its moving picture too, that sharp at most.
+    pub async fn stream(&self, id: &str, height: Option<u32>, held: impl Fn(f64)) -> anyhow::Result<Source> {
         // For `ios/try.sh`: YouTube takes GitHub's servers for bots and gives them no songs.
         if let Ok(url) = std::env::var("YTM_TEST_STREAM") {
             let length = std::env::var("YTM_TEST_LENGTH").ok().and_then(|l| l.parse().ok());
-            return Ok(Source { url, agent: length.map(|_| UA), length, loudness: None });
+            let film = std::env::var("YTM_TEST_FILM").ok().filter(|_| height.is_some()).map(|url| Film { url, agent: None });
+            return Ok(Source { url, agent: length.map(|_| UA), length, loudness: None, film });
         }
         let distrusted = self.refused.lock().unwrap().is_some_and(|at| at.elapsed() < DISTRUST);
         if !distrusted || !self.signed_in().await {
-            let answer = match self.stream_once(id, false).await {
+            let answer = match self.stream_once(id, height, false).await {
                 // A fresh visitor doesn't change that.
                 Err(e) if !e.is::<SignInNeeded>() => {
                     log::warn!("stream {id}: {e:#}; trying again");
-                    self.stream_once(id, true).await
+                    self.stream_once(id, height, true).await
                 }
                 answer => answer,
             };
             match answer {
-                Ok((url, loudness)) => return Ok(Source { url, loudness, ..Default::default() }),
+                Ok(source) => return Ok(source),
                 Err(e) if e.is::<SignInNeeded>() && self.signed_in().await => *self.refused.lock().unwrap() = Some(Instant::now()),
                 Err(e) => return Err(e),
             }
         }
         let Some(session) = self.session().await? else { anyhow::bail!("Sign in to play this song.") };
         let player = self.solver.player(&self.http).await?;
-        let (stream, newer) = tv::stream(&self.http, &session, &player, id, held).await;
+        let (stream, newer) = tv::stream(&self.http, &session, &player, id, height, held).await;
         self.keep(&session.cookie, &newer).await;
         stream
     }
 
-    async fn stream_once(&self, id: &str, fresh: bool) -> anyhow::Result<(String, Option<f32>)> {
+    async fn stream_once(&self, id: &str, height: Option<u32>, fresh: bool) -> anyhow::Result<Source> {
         let visitor = self.web(fresh).await?.visitor;
         let body = json!({
             "context": {"client": {
@@ -448,10 +491,13 @@ impl Api {
         if let Some(master) = streams["hlsManifestUrl"].as_str() {
             let master = self.http.get(master).send().await?.error_for_status()?.text().await?;
             if let Some(url) = hls_audio(&master) {
-                return Ok((url, loudness(&answer, format)));
+                let film = height.and_then(|height| versions::hls_film(&master, height)).map(|url| Film { url, agent: None });
+                return Ok(Source { url, loudness: loudness(&answer, format), film, ..Default::default() });
             }
         }
-        format["url"].as_str().map(|url| (url.to_owned(), loudness(&answer, format))).context("YouTube gave no audio for this song")
+        let film = height.and_then(|height| versions::file_film(arr(&streams["adaptiveFormats"]), height)).and_then(|f| f["url"].as_str()).map(|url| Film { url: url.to_owned(), agent: Some(UA) });
+        let url = format["url"].as_str().context("YouTube gave no audio for this song")?.to_owned();
+        Ok(Source { url, loudness: loudness(&answer, format), film, ..Default::default() })
     }
 
     pub async fn image(&self, url: &str) -> anyhow::Result<Vec<u8>> {
@@ -503,7 +549,7 @@ mod tests {
 
     #[test]
     fn songs_are_kept_as_they_were() {
-        let t = Track { id: "a".into(), title: "T".into(), artists: "B".into(), artist_id: Some("UC1".into()), duration: Some(90), explicit: true, ..Default::default() };
+        let t = Track { id: "a".into(), title: "T".into(), artists: "B".into(), artist_id: Some("UC1".into()), duration: Some(90), explicit: true, video: true, ..Default::default() };
         assert_eq!(Track::from_json(&t.to_json()), Some(t));
         assert_eq!(Track::from_json(&Value::Null), None);
     }
@@ -531,11 +577,46 @@ mod tests {
         let found = api.search("daft punk one more time").await.unwrap();
         let songs = &found.songs;
         assert!(found.top.is_some() && found.shelves.len() > 1 && songs.len() > 5 && songs[0].duration.is_some() && songs[0].cover.is_some(), "{songs:?}");
-        let source = api.stream(&songs[0].id, |_| ()).await.unwrap();
+        let source = api.stream(&songs[0].id, None, |_| ()).await.unwrap();
         assert!(source.loudness.is_some_and(|db| db.abs() < 20.0), "{source:?}");
         let playlist = String::from_utf8(api.image(&source.url).await.unwrap()).unwrap();
         let segment = playlist.lines().find(|l| l.starts_with("https://")).unwrap();
         assert!(playlist.starts_with("#EXTM3U") && api.image(segment).await.unwrap().starts_with(b"ID3"));
+    }
+
+    /// A real song's music video, its picture, and the song back from it.
+    #[tokio::test]
+    #[ignore]
+    async fn finds_a_real_music_video() {
+        let api = Api::new(Settings::load()).unwrap();
+        let found = api.search("the weeknd blinding lights").await.unwrap();
+        assert!(found.shelves.iter().any(|s| s.title == "Videos" && matches!(&s.items, Items::Songs(v) if v.iter().all(|t| t.video))));
+        let song = found.songs[0].clone();
+        assert!(!song.video);
+        let video = api.version(&song).await.unwrap().expect("no video").track;
+        assert!(video.official && video.id != song.id, "{video:?}");
+        let back = api.version(&video).await.unwrap().expect("no song").track;
+        assert!(!back.video, "{back:?}");
+        let film = api.stream(&video.id, Some(720), |_| ()).await.unwrap().film.expect("no picture");
+        let playlist = String::from_utf8(api.image(&film.url).await.unwrap()).unwrap();
+        println!("{video:?}\n{}", playlist.lines().take(12).collect::<Vec<_>>().join("\n"));
+        assert!(playlist.starts_with("#EXTM3U"));
+    }
+
+    /// How many of a dozen well-known songs get their video: YouTube's order changes.
+    #[tokio::test]
+    #[ignore]
+    async fn finds_most_real_music_videos() {
+        let api = Api::new(Settings::load()).unwrap();
+        let mut found = 0;
+        for query in ["the weeknd blinding lights", "eminem without me", "a-ha take on me", "dua lipa levitating", "queen bohemian rhapsody", "sb19 gento", "newjeans ditto", "adele hello", "michael jackson billie jean", "ben&ben kathang isip", "taylor swift blank space", "bruno mars grenade"] {
+            let songs = pages::songs(&api.ask("search", json!({"query": query, "params": SONGS}), false).await.unwrap());
+            let Some(song) = songs.first() else { continue };
+            let version = api.version(song).await.unwrap();
+            println!("{} | {} | {:?}: {:?}", song.title, song.artists, song.duration, version.as_ref().map(|v| (&v.track.id, &v.track.title, v.track.duration)));
+            found += usize::from(version.is_some());
+        }
+        assert!(found >= 8, "{found}");
     }
 
     #[tokio::test]

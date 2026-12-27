@@ -17,6 +17,7 @@ use egui::scroll_area::{ScrollBarVisibility, ScrollSource};
 use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2};
 
 use crate::art;
+use crate::film;
 use crate::lyrics::{Lyrics, Provider, Sync};
 use crate::pages::{Browse, Card, Chip, EXPLORE, HOME, Items, Kind, LIBRARY, Link, Page, Rating, Shelf, Target};
 use crate::player::{Cmd, Player, Repeat, State, THUMB_PX};
@@ -44,11 +45,15 @@ const HEADING: f32 = 58.0;
 const BAR: f32 = 64.0;
 const TABS: f32 = 50.0;
 const TOP: f32 = 56.0;
+/// The player bar with the tabs beside it, on a phone held sideways.
+const SLIM: f32 = 54.0;
 const FIELD: f32 = 46.0;
 /// How many of the songs found show before "Show all".
 const SONGS: usize = 5;
 /// How long the background takes to turn into the next song's.
 const FADE: f64 = 1.2;
+/// How long a video's controls stay up after a touch (s).
+const CONTROLS_STAY: f64 = 3.5;
 const TEXTURES_KEPT: usize = 150;
 /// What Now Playing shows over its controls.
 #[derive(Clone, Copy, PartialEq)]
@@ -115,6 +120,11 @@ pub struct App {
     wanted: String,
     /// Now Playing's menu is up.
     menu: bool,
+    /// Where music videos show.
+    film: film::Screen,
+    /// A video fills the screen, and when that was last touched.
+    full: bool,
+    touched: f64,
     /// Where the finger holds the progress bar, 0 to 1.
     seeking: Option<f32>,
 }
@@ -163,6 +173,9 @@ impl App {
             said: None,
             wanted: String::new(),
             menu: false,
+            film: film::Screen::new(gpu),
+            full: false,
+            touched: 0.0,
             seeking: None,
         })
     }
@@ -550,7 +563,7 @@ impl App {
 
     /// The top of an album, a playlist or an artist.
     fn header(&mut self, ui: &mut Ui, s: &mut State, page: &Page) {
-        let width = ui.available_width();
+        let (width, high) = (ui.available_width(), ui.clip_rect().height());
         let middle = |ui: &Ui, y: f32, text: &str, rows, font, color| {
             let text = wrapped(ui, width - 48.0, rows, text, font, color);
             let size = text.size();
@@ -565,7 +578,7 @@ impl App {
         }
         let mut hide = (false, DIM);
         let mut y = if page.kind == Kind::Artist {
-            let banner = Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(width, width * 0.62));
+            let banner = Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(width, (width * 0.62).min(high * 0.62)));
             self.cover(ui, s, page.cover.as_deref(), BANNER_PX, true, banner, 0);
             let name = wrapped(ui, width - 2.0 * MARGIN, 2, &page.title, bold(32.0), TEXT);
             gradient(ui.painter(), banner.with_min_y(banner.center().y), Color32::TRANSPARENT, shade(0.65));
@@ -575,7 +588,7 @@ impl App {
             ui.painter().text(pos2(banner.right() - MARGIN, banner.bottom() + 20.0), Align2::RIGHT_CENTER, "Hide artist", semibold(14.0), hide.1);
             banner.bottom() + 32.0
         } else {
-            let side = (width * 0.56).min(260.0);
+            let side = (width * 0.56).min(260.0).min(high * 0.56);
             let cover = Rect::from_center_size(pos2(ui.max_rect().center().x, top + 12.0 + side / 2.0), Vec2::splat(side));
             shadow(ui, cover);
             self.cover(ui, s, page.cover.as_deref(), crate::player::COVER_PX, false, cover, 10);
@@ -826,63 +839,183 @@ impl App {
         if sheet.dragged() && sheet.total_drag_delta().is_some_and(|d| d.y > 90.0 && d.y > 2.0 * d.x.abs()) {
             self.open = false;
         }
+        let wide = wide(screen);
+        let was_full = std::mem::replace(&mut self.full, wide && s.picture && self.view == View::Cover);
+        if self.full {
+            if !was_full {
+                self.touched = ui.input(|i| i.time);
+            }
+            return self.full_screen(ui, s, track, screen, area, sheet.clicked());
+        }
+        self.corners(ui, area);
+        // Held sideways, the controls share the width with the cover, or with the list open.
+        let (column, right) = if !wide {
+            (area.shrink2(vec2(24.0, 0.0)), area)
+        } else if self.view == View::Cover {
+            let side = (area.height() - TOP - 16.0).min(area.width() * 0.42);
+            let right = area.with_min_x(area.left() + 24.0 + side + 32.0);
+            (right.with_max_x(area.right() - 24.0), right)
+        } else {
+            let left = area.with_min_x(area.left() + 24.0).with_max_x(area.left() + area.width() * 0.44);
+            (left, area.with_min_x(left.right() + 16.0))
+        };
+        let head = pos2(right.center().x, area.top() + 28.0);
+        // A music video's song has its own words.
+        let heard = s.sounding().unwrap_or(track).clone();
+        let sources = if let Some(Some(Ok(l))) = s.lyrics.get(&heard.id) { l.clone() } else { Arc::default() };
+        let title = match self.view {
+            View::Cover => "Now playing",
+            View::Queue => "Up next",
+            View::Lyrics => "Lyrics",
+        };
+        if self.view == View::Lyrics && !sources.is_empty() && !s.picture {
+            self.sources(ui, head, &heard.id, &sources);
+        } else if self.view == View::Cover && s.both() {
+            self.sides(ui, s, head);
+        } else {
+            ui.painter().text(head, Align2::CENTER_CENTER, title, semibold(14.0), DIM);
+        }
+        // Upright, the controls keep their room; the cover takes what's left.
+        let cover = if wide {
+            let side = if self.view == View::Cover { column.left() - 32.0 - area.left() - 24.0 } else { 56.0 };
+            Rect::from_min_size(area.min + vec2(24.0, TOP), Vec2::splat(side))
+        } else {
+            let side = column.width().min(area.height() - TOP - CONTROLS).max(80.0);
+            Rect::from_center_size(pos2(area.center().x, area.top() + TOP + side / 2.0 + 8.0), Vec2::splat(side))
+        };
+        let (top, list) = if wide {
+            (area.top() + 28.0, right.with_min_y(area.top() + TOP))
+        } else {
+            let top = if self.view == View::Cover { cover.bottom() } else { area.bottom() - CONTROLS_LOW } - area.top();
+            let top = area.top() + ui.ctx().animate_value_with_time(Id::unique("controls"), top, self.settings.motion(0.2));
+            (top, Rect::from_x_y_ranges(area.x_range(), area.top() + TOP..=top + 12.0))
+        };
+        self.settled = std::mem::replace(&mut self.list, list) == list;
+        match self.view {
+            View::Queue => self.queue(ui, s, list),
+            View::Lyrics if s.picture => _ = self.note(ui, list, "Music videos play without lyrics. Pick Song to read along.", DIM),
+            View::Lyrics => self.lyrics(ui, s, &heard, list),
+            // As wide as the screen: a video is wider than it's high.
+            View::Cover if s.picture => self.picture(ui, s, track, cover.with_min_x(area.left()).with_max_x(area.right()), cover),
+            View::Cover => {
+                shadow(ui, cover);
+                self.cover(ui, s, track.cover.as_deref(), crate::player::COVER_PX, true, cover, 10);
+            }
+        }
+        let beside = wide && self.view != View::Cover;
+        if beside {
+            self.cover(ui, s, track.cover.as_deref(), THUMB_PX, false, cover, 6);
+        }
+        self.controls(ui, s, track, column, top + 40.0, if beside { cover.width() + 12.0 } else { 0.0 });
+        if self.menu {
+            self.song_menu(ui, track, screen, area.right_top() + vec2(-MARGIN, 50.0));
+        }
+    }
+
+    /// Now Playing's way out, and its menu.
+    fn corners(&mut self, ui: &Ui, area: Rect) {
         if button(ui, area.left_top() + vec2(MARGIN + 12.0, 28.0), DOWN, 26.0, TEXT, "Close") {
             self.open = false;
         }
         if button(ui, area.right_top() + vec2(-MARGIN - 12.0, 28.0), MORE, 22.0, TEXT, "More") {
             self.menu = true;
         }
-        let title = match self.view {
-            View::Cover => "Now playing",
-            View::Queue => "Up next",
-            View::Lyrics => "Lyrics",
-        };
-        let sources = if let Some(Some(Ok(l))) = s.lyrics.get(&track.id) { l.clone() } else { Arc::default() };
-        if self.view == View::Lyrics && !sources.is_empty() {
-            self.sources(ui, area.center_top() + vec2(0.0, 28.0), &track.id, &sources);
-        } else {
-            ui.painter().text(area.center_top() + vec2(0.0, 28.0), Align2::CENTER_CENTER, title, semibold(14.0), DIM);
-        }
-        let left = area.left() + 24.0;
-        let width = area.width() - 48.0;
-        // The controls keep their room; the cover takes what's left.
-        let side = width.min(area.height() - TOP - CONTROLS).max(80.0);
-        let cover = Rect::from_center_size(pos2(area.center().x, area.top() + TOP + side / 2.0 + 8.0), Vec2::splat(side));
-        let top = if self.view == View::Cover { cover.bottom() } else { area.bottom() - CONTROLS_LOW } - area.top();
-        let top = area.top() + ui.ctx().animate_value_with_time(Id::unique("controls"), top, self.settings.motion(0.2));
-        let list = Rect::from_x_y_ranges(area.x_range(), area.top() + TOP..=top + 12.0);
-        self.settled = std::mem::replace(&mut self.list, list) == list;
-        match self.view {
-            View::Queue => self.queue(ui, s, list),
-            View::Lyrics => self.lyrics(ui, s, track, list),
-            View::Cover => {
-                shadow(ui, cover);
-                self.cover(ui, s, track.cover.as_deref(), crate::player::COVER_PX, true, cover, 10);
-            }
-        }
+    }
 
-        let mut y = top + 40.0;
-        line(ui, pos2(left, y), width, &track.title, bold(26.0), TEXT);
+    /// The switch between a song and its music video, around `at`.
+    fn sides(&self, ui: &Ui, s: &State, at: Pos2) {
+        // The one picked shows as picked while it's looked up.
+        let video = s.side.filter(|_| s.loading).or(if s.picture { Some(true) } else { s.sounding().filter(|t| !t.video).map(|_| false) });
+        if let Some(i) = segments(ui, Rect::from_center_size(at, vec2(168.0, 38.0)), "side", &["Song", "Video"], video.map(usize::from)) {
+            self.player.send(Cmd::Side(i == 1));
+        }
+    }
+
+    /// The music video's picture, as large as fits in `rect`; until it's here, its cover in `cover`.
+    fn picture(&mut self, ui: &Ui, s: &mut State, track: &Track, rect: Rect, cover: Rect) {
+        let Some((id, size)) = self.film.picture() else {
+            let url = s.sounding().unwrap_or(track).cover.clone();
+            return self.cover(ui, s, url.as_deref(), crate::player::COVER_PX, true, cover, 10);
+        };
+        let fit = (rect.width() / size.x).min(rect.height() / size.y);
+        ui.painter().image(id, Rect::from_center_size(rect.center(), size * fit), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    }
+
+    /// A music video over the whole screen of a phone held sideways. A tap brings its
+    /// controls up, or puts them away.
+    fn full_screen(&mut self, ui: &mut Ui, s: &mut State, track: &Track, screen: Rect, area: Rect, tapped: bool) {
+        ui.painter().rect_filled(screen, 0, Color32::BLACK);
+        self.picture(ui, s, track, screen, Rect::from_center_size(screen.center(), Vec2::splat(screen.height() * 0.6)));
+        let (now, held) = ui.input(|i| (i.time, i.pointer.primary_down()));
+        let up = !s.playing || s.loading || self.menu || self.seeking.is_some() || now - self.touched < CONTROLS_STAY;
+        if tapped {
+            self.touched = if up { f64::MIN } else { now };
+        } else if up && held {
+            self.touched = now;
+        }
+        let shown = ui.ctx().animate_bool_with_time(Id::unique("video controls"), up, self.settings.motion(0.2));
+        if shown == 0.0 {
+            return;
+        }
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(screen).id_salt("video controls"));
+        ui.multiply_opacity(shown);
+        if !up {
+            ui.disable();
+        }
+        let ui = &mut ui;
+        ui.painter().rect_filled(screen, 0, shade(0.5));
+        self.corners(ui, area);
+        if s.both() {
+            self.sides(ui, s, area.center_top() + vec2(0.0, 28.0));
+        }
+        if button(ui, area.right_top() + vec2(-MARGIN - 64.0, 28.0), QUEUE, 21.0, TEXT, "Up next") {
+            self.view = View::Queue;
+        }
+        self.transport(ui, s, screen.center(), 110.0);
+        let bar = area.shrink2(vec2(24.0, 0.0));
+        let y = area.bottom() - 32.0;
+        let (under, color) = match (&s.error, &s.note) {
+            (_, Some(n)) => (n.as_str(), DIM),
+            (Some(e), _) => (e.as_str(), ERROR),
+            _ => (track.artists.as_str(), DIM),
+        };
+        line(ui, pos2(bar.left(), y - 58.0), bar.width(), &track.title, bold(20.0), TEXT);
+        line(ui, pos2(bar.left(), y - 34.0), bar.width(), under, regular(14.0), color);
+        self.progress(ui, s, Rect::from_center_size(pos2(bar.center().x, y), vec2(bar.width(), TOUCH)));
+        if self.menu {
+            self.song_menu(ui, track, screen, area.right_top() + vec2(-MARGIN, 50.0));
+        }
+    }
+
+    /// Previous, play or pause, and next, `apart` from each other.
+    fn transport(&mut self, ui: &Ui, s: &State, at: Pos2, apart: f32) {
+        self.play_button(ui, s, at, 35.0);
+        if button(ui, at - vec2(apart, 0.0), BACK, 28.0, TEXT, "Previous song") {
+            self.player.send(Cmd::Previous);
+        }
+        if button(ui, at + vec2(apart, 0.0), FORWARD, 28.0, TEXT, "Next song") {
+            self.player.send(Cmd::Next);
+        }
+    }
+
+    /// The song's name (its middle at `y`, `indent` in), its progress and the buttons, down
+    /// `column` to the row at its bottom.
+    fn controls(&mut self, ui: &mut Ui, s: &mut State, track: &Track, column: Rect, mut y: f32, indent: f32) {
+        let (left, width, center) = (column.left(), column.width(), column.center().x);
+        line(ui, pos2(left + indent, y), width - indent, &track.title, bold(if indent > 0.0 { 20.0 } else { 26.0 }), TEXT);
         y += 30.0;
-        let artist = Rect::from_center_size(pos2(area.center().x, y), vec2(width, 34.0));
+        let artist = Rect::from_min_max(pos2(left + indent, y - 17.0), pos2(column.right(), y + 17.0));
         let (clicked, color) = if track.artist_id.is_some() { tap(ui, artist, "artist", &track.artists, DIM) } else { (false, DIM) };
-        line(ui, pos2(left, y), width, &track.artists, regular(17.0), color);
+        line(ui, artist.left_center(), artist.width(), &track.artists, regular(17.0), color);
         if let Some(id) = track.artist_id.as_ref().filter(|_| clicked) {
             self.go(&Target::Page(Browse::new(id)));
         }
 
         y += 44.0;
-        self.progress(ui, s, Rect::from_center_size(pos2(area.center().x, y), vec2(width, TOUCH)));
+        self.progress(ui, s, Rect::from_center_size(pos2(center, y), vec2(width, TOUCH)));
 
         y += 76.0;
-        let center = area.center().x;
-        self.play_button(ui, s, pos2(center, y), 35.0);
-        if button(ui, pos2(center - 80.0, y), BACK, 28.0, TEXT, "Previous song") {
-            self.player.send(Cmd::Previous);
-        }
-        if button(ui, pos2(center + 80.0, y), FORWARD, 28.0, TEXT, "Next song") {
-            self.player.send(Cmd::Next);
-        }
+        self.transport(ui, s, pos2(center, y), 80.0);
         if button(ui, pos2(left + 12.0, y), SHUFFLE, 22.0, if s.unshuffled.is_some() { self.accent } else { DIM }, "Shuffle") {
             self.player.send(Cmd::Shuffle);
         }
@@ -891,13 +1024,12 @@ impl App {
             self.player.send(Cmd::Repeat);
         }
         if let Some((e, color)) = s.note.as_ref().map(|n| (n, DIM)).or(s.error.as_ref().map(|e| (e, ERROR))) {
-            let text = wrapped(ui, width, if self.view == View::Cover { 4 } else { 1 }, e, regular(14.0), color);
+            // As much as fits over the row.
+            let rows = (((column.bottom() - 59.0 - y - 44.0) / 18.0) as usize).clamp(1, 4);
+            let text = wrapped(ui, width, rows, e, regular(14.0), color);
             ui.painter().galley(pos2(left, y + 44.0), text, color);
         }
-        self.actions(ui, s, Rect::from_center_size(pos2(center, area.bottom() - 34.0), vec2(width, 50.0)));
-        if self.menu {
-            self.song_menu(ui, track, screen, area.right_top() + vec2(-MARGIN, 50.0));
-        }
+        self.actions(ui, s, Rect::from_center_size(pos2(center, column.bottom() - 34.0), vec2(width, 50.0)));
     }
 
     /// What else there is to do with the playing song, its right top at `at`.
@@ -1189,6 +1321,11 @@ fn line_in(ui: &Ui, rect: Rect, text: &str) {
     line(ui, rect.left_center() + vec2(18.0, 0.0), rect.width() - 28.0, text, semibold(14.0), TEXT);
 }
 
+/// Whether the phone is held sideways.
+fn wide(screen: Rect) -> bool {
+    screen.width() > screen.height()
+}
+
 fn shadow(ui: &Ui, rect: Rect) {
     let shadow = egui::Shadow { offset: [0, 10], blur: 50, spread: 0, color: shade(0.5) };
     ui.painter().add(shadow.as_shape(rect, 10));
@@ -1215,7 +1352,9 @@ impl App {
 
         // `YTM_TEST_QUERY`: the first song found plays by itself.
         if s.queue.is_empty() && !s.results.songs.is_empty() && std::env::var_os("YTM_TEST_QUERY").is_some() {
-            player.send(Cmd::Play(s.results.songs.clone(), 0));
+            let mut songs = s.results.songs.clone();
+            songs[0].video |= std::env::var_os("YTM_TEST_FILM").is_some();
+            player.send(Cmd::Play(songs, 0));
             self.open = std::env::var_os("YTM_TEST_OPEN").is_some_and(|v| !v.is_empty());
         }
 
@@ -1231,6 +1370,16 @@ impl App {
         let now = track.as_ref().map(|t| t.id.clone());
         self.now = now;
         let up = ctx.animate_bool_with_time_and_easing(Id::unique("open"), self.open && track.is_some(), self.settings.motion(0.28), egui::emath::easing::cubic_out);
+        // The picture runs only while it's looked at.
+        let looked_at = self.open && s.picture && self.view == View::Cover;
+        let film = s.film.clone().filter(|_| s.picture);
+        let sound = looked_at.then(crate::sound::peek);
+        if let Some((film, e)) = film.as_ref().zip(self.film.roll(film.as_ref(), sound)) {
+            player.send(Cmd::Unseen(film.url.clone(), e));
+        }
+        if looked_at && film.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(if s.playing { 16 } else { 100 }));
+        }
         if up < 1.0 {
             self.backdrop(ui, screen, screen, false);
             ui.add_enabled_ui(!self.open, |ui| self.under(ui, &mut s, track.as_ref(), screen, area, moved));
@@ -1246,8 +1395,12 @@ impl App {
 
     /// The tabs' pages, and the player bar and tabs under them.
     fn under(&mut self, ui: &mut Ui, s: &mut State, track: Option<&Track>, screen: Rect, area: Rect, finger: Option<(Pos2, Pos2)>) {
-        let bar = if track.is_some() { BAR } else { 0.0 };
-        let panel = Rect::from_min_max(pos2(screen.left(), area.bottom() - TABS - bar), screen.max);
+        // Side by side where there's more width than height.
+        let wide = wide(screen);
+        let high = if wide { SLIM } else { TABS + if track.is_some() { BAR } else { 0.0 } };
+        let panel = Rect::from_min_max(pos2(screen.left(), area.bottom() - high), screen.max);
+        let tabs = Rect::from_min_max(pos2(area.left(), area.bottom() - if wide { SLIM - 2.0 } else { TABS }), area.max);
+        let tabs = if wide && track.is_some() { tabs.with_min_x(area.right() - 216.0) } else { tabs };
         let content = area.with_max_y(panel.top());
         let opened = &mut self.opened[self.tab as usize];
         if let Some(page) = opened.last().cloned() {
@@ -1274,9 +1427,10 @@ impl App {
         }
         ui.painter().rect_filled(panel, 0, shade(0.6));
         if let Some(t) = track {
-            self.bar(ui, s, t, panel.with_max_y(panel.top() + BAR));
+            let bar = if wide { Rect::from_min_max(pos2(area.left(), panel.top()), pos2(tabs.left(), area.bottom())) } else { panel.with_max_y(panel.top() + BAR) };
+            self.bar(ui, s, t, bar);
         }
-        self.tabs(ui, Rect::from_min_size(pos2(area.left(), area.bottom() - TABS), vec2(area.width(), TABS)), s.signed_in);
+        self.tabs(ui, tabs, s.signed_in);
     }
 }
 
@@ -1334,6 +1488,7 @@ mod tests {
     use super::*;
     use crate::lyrics::{Line, Part};
     use crate::pages::Found;
+    use crate::versions::Version;
     use egui::{Event, PointerButton, TouchDeviceId, TouchId, TouchPhase};
 
     /// The real screens over the silent player, touched by a finger.
@@ -1341,6 +1496,7 @@ mod tests {
         ctx: egui::Context,
         app: App,
         time: f64,
+        size: Vec2,
     }
 
     impl Phone {
@@ -1351,12 +1507,12 @@ mod tests {
             for page in [HOME, EXPLORE] {
                 app.player.state().pages.insert(Browse::new(page), Some(Ok(Arc::default())));
             }
-            Self { ctx, app, time: 0.0 }
+            Self { ctx, app, time: 0.0, size: vec2(393.0, 852.0) }
         }
 
         fn frame(&mut self, events: Vec<Event>) {
             self.time += 0.02;
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(393.0, 852.0))), time: Some(self.time), events, ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
             self.ctx.run_ui(input, |ui| self.app.draw(ui)).textures_delta.clear();
         }
 
@@ -1442,6 +1598,70 @@ mod tests {
         assert!(!phone.app.open);
     }
 
+    /// The same with the phone held sideways: the bar beside the tabs, the controls beside
+    /// the cover, and Up next beside the controls.
+    #[test]
+    fn taps_reach_what_they_should_sideways() {
+        let mut phone = Phone::new();
+        phone.size = vec2(852.0, 393.0);
+        phone.app.player.send(Cmd::Play(vec![song("one"), song("two")], 0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        phone.tap(pos2(852.0 - 36.0, 393.0 - 30.0));
+        assert!(phone.app.tab == Tab::Library && !phone.app.open);
+        phone.tap(pos2(200.0, 393.0 - 30.0));
+        assert!(phone.app.open);
+
+        let side = 393.0 - TOP - 16.0;
+        let (left, right) = (24.0 + side + 32.0, 852.0 - 24.0);
+        let bar = 28.0 + 40.0 + 30.0 + 44.0;
+        phone.swipe(pos2(left + 50.0, bar), pos2((left + right) / 2.0, bar));
+        let at = phone.app.player.state().position;
+        assert!((at - 100.0).abs() < 3.0, "seeked to {at}");
+
+        phone.tap(pos2(right - 40.0, 393.0 - 34.0));
+        assert!(phone.app.view == View::Queue);
+        phone.tap(pos2(650.0, TOP + ROW * 1.5));
+        assert_eq!(phone.playing().as_deref(), Some("two"));
+    }
+
+    /// A song that has a video has the switch; the video fills the screen of a phone held
+    /// sideways, where a tap puts its controls away and brings them back.
+    #[test]
+    fn a_music_video_shows() {
+        let mut phone = Phone::new();
+        phone.app.player.send(Cmd::Play(vec![song("one")], 0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        phone.app.open = true;
+        let video = pos2(393.0 / 2.0 + 42.0, 28.0);
+        phone.app.player.state().versions.insert("one".into(), Some(None));
+        phone.tap(video);
+        assert_eq!(phone.app.player.state().side, None, "no switch without a video");
+        let version = Version { track: Track { video: true, official: true, ..song("video") }, offset: 0.0 };
+        phone.app.player.state().versions.insert("one".into(), Some(Some(version)));
+        phone.tap(video);
+        let s = phone.app.player.state();
+        assert!(s.side == Some(true) && s.picture && s.sounding().is_some_and(|t| t.id == "video"));
+        drop(s);
+
+        phone.size = vec2(852.0, 393.0);
+        (phone.app.player.state().playing, phone.app.player.state().loading) = (true, false);
+        let up = |phone: &mut Phone| {
+            (phone.app.player.state().playing, phone.app.player.state().loading) = (true, false);
+            phone.frame(vec![]);
+            phone.time - phone.app.touched < CONTROLS_STAY
+        };
+        assert!(up(&mut phone) && phone.app.full);
+        phone.finger(TouchPhase::Start, pos2(200.0, 150.0));
+        phone.finger(TouchPhase::End, pos2(200.0, 150.0));
+        assert!(!up(&mut phone), "put away");
+        phone.finger(TouchPhase::Start, pos2(200.0, 150.0));
+        phone.finger(TouchPhase::End, pos2(200.0, 150.0));
+        assert!(up(&mut phone), "back");
+        // Up next, from its corner.
+        phone.tap(pos2(852.0 - MARGIN - 64.0, 28.0));
+        assert!(phone.app.view == View::Queue && !phone.app.full);
+    }
+
     fn lyrics(provider: Provider, sync: Sync, lines: Vec<Line>) -> Lyrics {
         Lyrics { lines, sync, provider, language: None, songwriters: vec![], unison: None }
     }
@@ -1516,8 +1736,8 @@ mod tests {
         let mut phone = Phone::new();
         phone.tap(pos2(393.0 - MARGIN - 12.0, TOP / 2.0));
         assert_eq!(phone.app.opened[0].last(), Some(&Browse::new(options::SETTINGS)));
-        // Themes, the first under Look: past the search field and Listening's five.
-        phone.tap(pos2(150.0, 102.0 + 42.0 + 5.0 * 54.0 + 42.0 + 27.0));
+        // Themes, the first under Look: past the search field and Listening's six.
+        phone.tap(pos2(150.0, 102.0 + 42.0 + 6.0 * 54.0 + 42.0 + 27.0));
         assert_eq!(phone.app.opened[0].len(), 2);
         // "Classic", the right half of the first row.
         let look = TOP + 94.0;
@@ -1552,7 +1772,7 @@ mod tests {
             for (i, s) in settings::ALL.iter().enumerate() {
                 phone.app.settings.set(i, on.min(s.options.len() - 1));
             }
-            for title in ["Playback", "Sound", "Lyrics", "Content & ratings", "Themes", "Appearance", "Account", "General", "Advanced", "About", ": listening history"] {
+            for title in ["Playback", "Sound", "Lyrics", "Music videos", "Content & ratings", "Themes", "Appearance", "Account", "General", "Advanced", "About", ": listening history"] {
                 phone.app.opened[0] = vec![Browse::new(format!("{}{title}", options::SETTINGS))];
                 phone.frame(vec![]);
             }

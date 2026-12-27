@@ -16,6 +16,7 @@ use crate::translate::Extras;
 use crate::pages::{self, Browse, Channel, Found, Page, Rating};
 use crate::settings::{self, Settings};
 use crate::sound::{self, Snapshot, Sound};
+use crate::versions::{Film, Version};
 use crate::yt::{Api, Source, Track, sized};
 
 /// How soon a failed look-up of the next song's stream is tried again.
@@ -30,6 +31,8 @@ const REFRESH: Duration = Duration::from_secs(600);
 const EARLY: f64 = 40.0;
 /// The most a quiet song is turned up (dB): past this its peaks would be held down all the time.
 const MAX_BOOST: f32 = 6.0;
+/// How long a song waits to know whether it plays as its other version.
+const PAIRED_WITHIN: Duration = Duration::from_secs(8);
 /// How often the queue and the place in it are written down while a song plays.
 const NOTED: Duration = Duration::from_secs(10);
 /// A song counts as listened to after this many seconds.
@@ -64,6 +67,12 @@ pub enum Cmd {
     Repeat,
     /// Follow the playing song with songs like it.
     Radio,
+    /// Play the music video, or the song, of this queue's from here on.
+    Side(bool),
+    /// A track's other version, if it has one.
+    Paired(String, Option<Version>),
+    /// The picture of this video didn't load.
+    Unseen(String, String),
     Tuned(String, Result<Vec<Track>, String>),
     /// Rate the playing song; the same again takes it back.
     Rate(Rating),
@@ -131,6 +140,15 @@ pub struct State {
     /// While shuffled, the queue in its own order.
     pub unshuffled: Option<Vec<Track>>,
     pub repeat: Repeat,
+    /// The side picked by hand for this queue: its music videos, or its songs.
+    pub side: Option<bool>,
+    /// Tracks' other versions by ID: `None` while looked up.
+    pub versions: HashMap<String, Option<Option<Version>>>,
+    /// What plays in place of the queue's song.
+    pub version: Option<Version>,
+    /// It plays with its moving picture, and that once it's known.
+    pub picture: bool,
+    pub film: Option<Film>,
     /// Its stream is being looked up.
     pub loading: bool,
     pub playing: bool,
@@ -165,6 +183,47 @@ pub struct State {
 impl State {
     pub fn current(&self) -> Option<&Track> {
         self.queue.get(self.index)
+    }
+
+    /// What plays: the queue's song, or its other version.
+    pub fn sounding(&self) -> Option<&Track> {
+        self.version.as_ref().map(|v| &v.track).or_else(|| self.current())
+    }
+
+    /// Whether the playing song is there both as a song and as a video.
+    pub fn both(&self) -> bool {
+        self.current().is_some_and(|t| t.video || matches!(self.versions.get(&t.id), Some(Some(Some(_)))))
+    }
+
+    /// The place in the queue's own song.
+    fn place(&self) -> f64 {
+        (self.position - self.version.as_ref().map_or(0.0, |v| v.offset)).max(0.0)
+    }
+
+    /// What a song of the queue plays as, and whether with its picture; `None` while its
+    /// other version is looked up.
+    fn plays_as(&self, t: &Track, settings: &Settings) -> Option<(Option<Version>, bool)> {
+        let video = self.side.unwrap_or(settings.on(settings::SHOW_VIDEOS));
+        // Videos on in Settings leaves songs be: only one picked by hand plays in their place.
+        let other = if t.video { t.official && !video && (self.side.is_some() || settings.on(settings::PLAY_SONGS)) } else { self.side == Some(true) };
+        if !other {
+            return Some((None, t.video && video));
+        }
+        let version = self.versions.get(&t.id)?.clone()?;
+        let moves = version.as_ref().map_or(t.video, |v| v.track.video);
+        Some((version, video && moves))
+    }
+
+    /// Start `t` as what it plays as, from `at` in its own time; from where that is.
+    fn take(&mut self, t: &Track, (version, picture): (Option<Version>, bool), at: f64) -> f64 {
+        let length = f64::from(version.as_ref().map_or(t.duration, |v| v.track.duration).unwrap_or(0));
+        // One that starts, starts at its own start, with the intro it may have.
+        let offset = version.as_ref().filter(|_| at > 0.0).map_or(0.0, |v| v.offset);
+        let end = if length > 1.0 { length - 1.0 } else { f64::MAX };
+        self.position = if offset == 0.0 && version.is_none() { at } else { (at + offset).clamp(0.0, end) };
+        (self.version, self.picture, self.length) = (version, picture, length);
+        self.film = None;
+        self.position
     }
 
     pub fn rating(&self) -> Rating {
@@ -269,7 +328,7 @@ impl State {
     /// As it's kept for the next start.
     fn written(&self) -> Value {
         let songs = |queue: &[Track]| queue.iter().map(Track::to_json).collect::<Vec<_>>();
-        json!({"queue": songs(&self.queue), "index": self.index, "position": self.position, "unshuffled": self.unshuffled.as_deref().map(songs)})
+        json!({"queue": songs(&self.queue), "index": self.index, "position": self.place(), "unshuffled": self.unshuffled.as_deref().map(songs)})
     }
 
     fn read(&mut self, kept: &Value) {
@@ -305,6 +364,23 @@ enum Stream {
     Failed,
 }
 
+/// The song got ready to go on with.
+struct Next {
+    /// Its load's number.
+    load: u64,
+    index: usize,
+    /// The queue's song, and what it plays as.
+    track: Track,
+    plays_as: (Option<Version>, bool),
+}
+
+impl Next {
+    /// What its stream goes by.
+    fn id(&self) -> &str {
+        self.plays_as.0.as_ref().map_or(&self.track.id, |v| &v.track.id)
+    }
+}
+
 #[derive(Clone)]
 pub struct Player {
     pub tx: UnboundedSender<Cmd>,
@@ -325,7 +401,7 @@ impl Player {
         sound::init(tx.clone(), runtime.handle().clone())?;
         sound::set(sound(&settings));
         let api = Arc::new(Api::new(settings.clone())?);
-        let engine = Engine { settings, awake: false, asked: None, noted: Instant::now(), heard: 0, api, tx: tx.clone(), state: state.clone(), ctx, load: 0, loads: 0, ready: None, search: 0, streams: HashMap::new(), waiting: None, retried: false };
+        let engine = Engine { settings, awake: false, asked: None, noted: Instant::now(), heard: 0, api, tx: tx.clone(), state: state.clone(), ctx, load: 0, loads: 0, ready: None, search: 0, streams: HashMap::new(), waiting: None, retried: false, unseen: false };
         std::thread::Builder::new().name("player".into()).spawn(move || runtime.block_on(engine.run(rx)))?;
         Ok(Self { tx, state })
     }
@@ -356,13 +432,15 @@ struct Engine {
     /// Counts loads and searches, so a late answer about an earlier one is told apart.
     load: u64,
     loads: u64,
-    /// The song got ready to go on with: its load's number, and its place in the queue.
-    ready: Option<(u64, usize, String)>,
+    ready: Option<Next>,
     search: u64,
     streams: HashMap<String, (Stream, Instant)>,
-    /// The song to start, and where, once its stream is known.
-    waiting: Option<(String, f64)>,
+    /// The song to start, and where, once its stream is known; or none while it isn't known
+    /// yet whether it plays as its other version.
+    waiting: Option<(Option<String>, f64)>,
     retried: bool,
+    /// The picture was looked up anew already.
+    unseen: bool,
 }
 
 impl Engine {
@@ -430,8 +508,14 @@ impl Engine {
         // locked phone's app soon after the sound stops.
         let after = if s.repeat == Repeat::One { Some(s.index) } else { s.next() };
         let near = s.length > 0.0 && s.length - position < EARLY * f64::from(settings::SPEEDS[self.settings.get(settings::SPEED)]).max(1.0);
-        let ready = after.filter(|_| near || self.ready.is_some()).map(|i| (i, s.queue[i].id.clone()));
-        let next = s.next().filter(|_| playing).map(|i| s.queue[i].id.clone());
+        let ready = after.filter(|_| near || self.ready.is_some()).map(|i| (i, s.queue[i].clone()));
+        let next = s.next().filter(|_| playing).map(|i| s.queue[i].clone());
+        if s.picture
+            && s.film.is_none()
+            && let Some(Source { film, .. }) = s.sounding().and_then(|t| self.source(&t.id))
+        {
+            s.film = film;
+        }
         // So are the songs that go on after the queue.
         let last = s.current().filter(|t| playing && next.is_none() && s.repeat == Repeat::Off && self.settings.on(settings::AUTOPLAY) && self.asked.as_ref() != Some(&t.id)).map(|t| t.id.clone());
         let heard = s.current().filter(|_| position > HEARD && self.heard != load && self.settings.on(settings::HISTORY)).cloned();
@@ -451,36 +535,75 @@ impl Engine {
             self.asked = Some(id.clone());
             self.like(id, Cmd::Follow);
         }
-        if let Some(id) = next
+        if let Some(t) = next
+            && let Some((id, video)) = self.stream_of(&t)
             && !matches!(self.streams.get(&id), Some((Stream::Failed, when)) if when.elapsed() < AGAIN)
         {
-            self.resolve(id);
+            self.resolve(id, video);
         }
         self.get_ready(ready);
         changed
     }
 
     /// Have this song of the queue ready to go on with, in place of any other.
-    fn get_ready(&mut self, next: Option<(usize, String)>) {
+    fn get_ready(&mut self, next: Option<(usize, Track)>) {
         let s = &self.settings;
         let next = next.filter(|_| s.on(settings::GAPLESS) || s.on(settings::CROSSFADE));
-        if let (Some((_, was, had)), Some((index, id))) = (&mut self.ready, &next)
-            && had == id
+        if let (Some(ready), Some((index, track))) = (&mut self.ready, &next)
+            && ready.track.id == track.id
         {
             // The queue may have changed around it.
-            *was = *index;
+            ready.index = *index;
             return;
         }
-        let source = next.as_ref().and_then(|(_, id)| self.source(id));
-        match (next, source) {
-            (Some((index, id)), Some(source)) => {
-                self.loads += 1;
-                sound::queue(Some((self.loads, &source, volume(&self.settings, &source))));
-                self.ready = Some((self.loads, index, id));
-            }
-            _ if self.ready.take().is_some() => sound::queue(None),
-            _ => {}
+        let next = next.and_then(|(index, track)| {
+            let plays_as = self.state.lock().unwrap().plays_as(&track, &self.settings)?;
+            let next = Next { load: self.loads + 1, index, track, plays_as };
+            Some((self.source(next.id())?, next))
+        });
+        if let Some((source, next)) = next {
+            self.loads = next.load;
+            sound::queue(Some((next.load, &source, volume(&self.settings, &source))));
+            self.ready = Some(next);
+        } else {
+            self.unready();
         }
+    }
+
+    /// What was to come after this song isn't any more.
+    fn unready(&mut self) {
+        if self.ready.take().is_some() {
+            sound::queue(None);
+        }
+    }
+
+    /// What a song of the queue streams as, and whether with a picture. Its other version is
+    /// looked up first where that's what plays.
+    fn stream_of(&self, t: &Track) -> Option<(String, bool)> {
+        let plays_as = self.state.lock().unwrap().plays_as(t, &self.settings);
+        let Some((version, _)) = plays_as else {
+            self.look_up(t);
+            return None;
+        };
+        let t = version.as_ref().map_or(t, |v| &v.track);
+        Some((t.id.clone(), t.video))
+    }
+
+    /// Look for a track's other version, once.
+    fn look_up(&self, t: &Track) {
+        let mut s = self.state.lock().unwrap();
+        // A listener's own upload isn't any song's video.
+        if (t.video && !t.official) || s.versions.contains_key(&t.id) {
+            return;
+        }
+        s.versions.insert(t.id.clone(), None);
+        let (api, tx, t) = (self.api.clone(), self.tx.clone(), t.clone());
+        tokio::spawn(async move {
+            let found = tokio::time::timeout(PAIRED_WITHIN, api.version(&t)).await.unwrap_or_else(|e| Err(e.into()));
+            let found = found.inspect_err(|e| log::warn!("the other version of {}: {e:#}", t.id)).ok().flatten();
+            log::info!("{} {}", t.id, found.as_ref().map_or("has no other version".into(), |v| format!("is also {} at {:.1} s", v.track.id, v.offset)));
+            let _ = tx.send(Cmd::Paired(t.id, found));
+        });
     }
 
     /// A song's stream, if it's known and still good.
@@ -607,7 +730,7 @@ impl Engine {
             Cmd::Play(queue, index) => {
                 let mut s = self.state.lock().unwrap();
                 let shuffled = s.unshuffled.take().is_some();
-                (s.queue, s.index) = (queue, index);
+                (s.queue, s.index, s.side) = (queue, index, None);
                 s.played.clear();
                 // The one asked for plays all the same.
                 s.hide(&self.settings);
@@ -623,7 +746,7 @@ impl Engine {
                     return;
                 }
                 let mut s = self.state.lock().unwrap();
-                (s.unshuffled, s.index, s.queue) = (None, random(queue.len()), queue);
+                (s.unshuffled, s.index, s.side, s.queue) = (None, random(queue.len()), None, queue);
                 s.played.clear();
                 s.shuffle(true, false);
                 drop(s);
@@ -649,6 +772,46 @@ impl Engine {
             Cmd::Radio => {
                 let Some(id) = self.state.lock().unwrap().current().map(|t| t.id.clone()) else { return };
                 self.like(id, Cmd::Tuned);
+            }
+            Cmd::Side(video) => {
+                let mut s = self.state.lock().unwrap();
+                s.side = Some(video);
+                let Some(t) = s.current().cloned() else { return };
+                let at = s.place();
+                let same = s.plays_as(&t, &self.settings).filter(|(v, _)| v.as_ref().map(|v| &v.track.id) == s.version.as_ref().map(|v| &v.track.id));
+                // The same upload with its picture, or without.
+                if let Some((_, picture)) = same {
+                    s.picture = picture;
+                    drop(s);
+                    self.unready();
+                    return;
+                }
+                let index = s.index;
+                drop(s);
+                self.go_from(index, at, false);
+            }
+            Cmd::Paired(id, version) => {
+                let mut s = self.state.lock().unwrap();
+                s.versions.insert(id.clone(), Some(version));
+                let here = s.current().is_some_and(|t| t.id == id);
+                drop(s);
+                if let Some((None, at)) = self.waiting.clone().filter(|_| here) {
+                    self.begin(at);
+                }
+            }
+            Cmd::Unseen(url, e) => {
+                let mut s = self.state.lock().unwrap();
+                let Some(id) = s.sounding().map(|t| t.id.clone()).filter(|_| s.film.as_ref().is_some_and(|f| f.url == url)) else { return };
+                log::warn!("the picture of {id}: {e}");
+                s.film = None;
+                // The address may have run out: once, look it up again.
+                if std::mem::replace(&mut self.unseen, true) {
+                    (s.picture, s.note) = (false, Some("This video's picture didn't load. Its sound plays on.".into()));
+                } else {
+                    drop(s);
+                    self.streams.remove(&id);
+                    self.resolve(id, true);
+                }
             }
             Cmd::Tuned(id, songs) => {
                 let mut s = self.state.lock().unwrap();
@@ -742,16 +905,17 @@ impl Engine {
                 }
             }
             Cmd::Went(load) => {
-                let Some((_, index, id)) = self.ready.take_if(|(ready, ..)| *ready == load) else { return };
+                let Some(Next { index, track, plays_as, .. }) = self.ready.take_if(|ready| ready.load == load) else { return };
                 let s = self.state.lock().unwrap();
                 // Taken out of the queue just now.
-                let index = s.queue.get(index).filter(|t| t.id == id).map(|_| index).or_else(|| s.queue.iter().position(|t| t.id == id));
+                let index = s.queue.get(index).filter(|t| t.id == track.id).map(|_| index).or_else(|| s.queue.iter().position(|t| t.id == track.id));
                 drop(s);
                 log::info!("went on to song {load}{}", output::place());
                 match index.and_then(|index| self.arrive(index, 0.0)) {
                     Some(track) => {
                         self.load = load;
                         output::describe(&track);
+                        self.take(&track, plays_as, 0.0);
                     }
                     None => self.step(false),
                 }
@@ -759,7 +923,7 @@ impl Engine {
             Cmd::Failed(load, e) if load == self.load && self.waiting.is_none() => {
                 log::warn!("playback failed: {e}");
                 let s = self.state.lock().unwrap();
-                let Some((id, at)) = s.current().map(|t| (t.id.clone(), s.position)) else { return };
+                let Some((id, video, at)) = s.sounding().map(|t| (t.id.clone(), t.video, s.position)) else { return };
                 drop(s);
                 // The address may have run out: once, look it up again and go on from there.
                 if std::mem::replace(&mut self.retried, true) {
@@ -767,16 +931,16 @@ impl Engine {
                     (s.playing, s.error) = (false, Some(e));
                 } else {
                     self.streams.remove(&id);
-                    self.begin(id, at);
+                    self.start(id, video, at);
                 }
             }
             Cmd::Ended(_) | Cmd::Failed(..) => {}
             Cmd::Resolved(id, stream) => {
                 let error = stream.as_ref().err().cloned();
                 self.streams.insert(id.clone(), (stream.map_or(Stream::Failed, Stream::Ready), Instant::now()));
-                if let Some((_, at)) = self.waiting.clone().filter(|(w, _)| *w == id) {
+                if let Some((_, at)) = self.waiting.clone().filter(|(w, _)| w.as_ref() == Some(&id)) {
                     match error {
-                        None => self.begin(id, at),
+                        None => self.start(id, false, at),
                         Some(e) => {
                             self.waiting = None;
                             let mut s = self.state.lock().unwrap();
@@ -786,7 +950,7 @@ impl Engine {
                 }
             }
             Cmd::Held(id, seconds) => {
-                if self.waiting.as_ref().is_some_and(|(w, _)| *w == id) {
+                if self.waiting.as_ref().is_some_and(|(w, _)| w.as_ref() == Some(&id)) {
                     self.state.lock().unwrap().note = Some(format!("YouTube starts this song in about {:.0} s", seconds.ceil()));
                 }
             }
@@ -877,7 +1041,16 @@ impl Engine {
         if [settings::FIRST, settings::UNISON, settings::LRCLIB, settings::YOUTUBE, settings::NETEASE].into_iter().any(changed) {
             s.lyrics.clear();
         }
-        let now = s.current().map(|t| t.id.clone());
+        let sharpness = changed(settings::VIDEO_QUALITY);
+        if sharpness {
+            // Their pictures are looked up anew, that sharp.
+            self.streams.retain(|_, (stream, _)| !matches!(stream, Stream::Ready(Source { film: Some(_), .. })));
+            s.film = None;
+        }
+        let again = s.sounding().filter(|t| t.video && s.picture && self.load != 0 && sharpness).map(|t| t.id.clone());
+        let sides = changed(settings::SHOW_VIDEOS) || changed(settings::PLAY_SONGS);
+        let current = s.current().cloned();
+        let now = s.sounding().map(|t| t.id.clone());
         let cover = s.current().and_then(large_cover).filter(|_| changed(settings::HIDE_COVERS));
         let smart = changed(settings::SMART);
         if smart {
@@ -885,12 +1058,30 @@ impl Engine {
         }
         drop(s);
         let loud = |id: Option<&String>| id.and_then(|id| self.source(id)).map(|source| volume(&self.settings, &source));
-        sound::volume(loud(now.as_ref()), loud(self.ready.as_ref().map(|(.., id)| id)));
+        sound::volume(loud(now.as_ref()), loud(self.ready.as_ref().map(|next| next.id().to_owned()).as_ref()));
         if let Some(url) = cover {
             self.cover(url);
         }
         if smart {
             self.mix();
+        }
+        if let Some(id) = again {
+            self.resolve(id, true);
+        }
+        // The playing one stays as it is; the next goes by what's set now.
+        if sides || sharpness {
+            self.unready();
+        }
+        if let Some(t) = current.filter(|_| sides) {
+            self.look_for_both(&t);
+        }
+    }
+
+    /// Have Now playing know whether the song is there as a video, or the video as a song.
+    fn look_for_both(&self, t: &Track) {
+        let songs_only = self.settings.on(settings::PLAY_SONGS) && !self.settings.on(settings::SHOW_VIDEOS) && self.state.lock().unwrap().side.is_none();
+        if t.video || !songs_only {
+            self.look_up(t);
         }
     }
 
@@ -914,7 +1105,7 @@ impl Engine {
     /// Play on from where the last start of the app left off.
     fn pick_up(&mut self) {
         let s = self.state.lock().unwrap();
-        let (index, at) = (s.index, s.position);
+        let (index, at) = (s.index, s.place());
         drop(s);
         self.go_from(index, at, false);
     }
@@ -952,22 +1143,21 @@ impl Engine {
         self.load = self.loads;
         sound::leave(self.load, fade);
         output::describe(&track);
-        self.begin(track.id, at);
+        self.begin(at);
         // What was to come after the last song isn't what comes after this one.
-        if self.ready.take().is_some() {
-            sound::queue(None);
-        }
+        self.unready();
     }
 
     /// The queue's song `index` is the one that plays now.
     fn arrive(&mut self, index: usize, at: f64) -> Option<Track> {
-        self.retried = false;
+        (self.retried, self.unseen) = (false, false);
         let mut s = self.state.lock().unwrap();
         let track = s.queue.get(index).cloned()?;
         s.index = index;
         s.position = at;
         s.played.insert(track.id.clone());
         s.length = track.duration.unwrap_or(0).into();
+        (s.version, s.picture, s.film) = (None, false, None);
         let unrated = s.signed_in && !s.ratings.contains_key(&track.id);
         drop(s);
         if unrated {
@@ -987,8 +1177,33 @@ impl Engine {
         Some(track)
     }
 
-    /// Start song `id` at `at` seconds, now if its stream is known, else once it is.
-    fn begin(&mut self, id: String, at: f64) {
+    /// Start the queue's song at `at` seconds of its own time, as itself or its other version.
+    fn begin(&mut self, at: f64) {
+        let Some(t) = self.state.lock().unwrap().current().cloned() else { return };
+        self.look_for_both(&t);
+        let Some((id, video)) = self.stream_of(&t) else {
+            let mut s = self.state.lock().unwrap();
+            (s.error, s.note, s.loading) = (None, None, true);
+            self.waiting = Some((None, at));
+            return;
+        };
+        let plays_as = self.state.lock().unwrap().plays_as(&t, &self.settings).unwrap_or_default();
+        let at = self.take(&t, plays_as, at);
+        self.start(id, video, at);
+    }
+
+    /// See `State::take`; the lock screen shows how long that is.
+    fn take(&self, t: &Track, plays_as: (Option<Version>, bool), at: f64) -> f64 {
+        let mut s = self.state.lock().unwrap();
+        let at = s.take(t, plays_as, at);
+        if s.version.is_some() {
+            output::length(s.length);
+        }
+        at
+    }
+
+    /// Start stream `id` at `at` seconds, now if it's known, else once it is.
+    fn start(&mut self, id: String, video: bool, at: f64) {
         let known = self.source(&id);
         let mut s = self.state.lock().unwrap();
         (s.error, s.note) = (None, None);
@@ -1000,23 +1215,25 @@ impl Engine {
                 sound::load(self.load, &source, at, volume(&self.settings, &source));
             }
             None => {
-                self.waiting = Some((id.clone(), at));
-                self.resolve(id);
+                self.waiting = Some((Some(id.clone()), at));
+                self.resolve(id, video);
             }
         }
     }
 
-    fn resolve(&mut self, id: String) {
+    /// Look up a stream, with its picture for a `video`.
+    fn resolve(&mut self, id: String, video: bool) {
         match self.streams.get(&id) {
             Some((Stream::Looking, _)) => return,
             Some((Stream::Ready(_), when)) if when.elapsed() < FRESH => return,
             _ => {}
         }
+        let height = video.then(|| settings::HEIGHTS[self.settings.get(settings::VIDEO_QUALITY)]);
         self.streams.insert(id.clone(), (Stream::Looking, Instant::now()));
         let (api, tx) = (self.api.clone(), self.tx.clone());
         tokio::spawn(async move {
             let held = |seconds| _ = tx.send(Cmd::Held(id.clone(), seconds));
-            let stream = api.stream(&id, held).await.map_err(|e| message(&e));
+            let stream = api.stream(&id, height, held).await.map_err(|e| message(&e));
             let _ = tx.send(Cmd::Resolved(id, stream));
         });
     }
@@ -1145,6 +1362,40 @@ mod tests {
         let mut s = State { queue: songs(0..5), index: 2, ..Default::default() };
         s.hide(&settings);
         assert!(ids(&s.queue) == [1, 2, 4] && s.index == 1);
+    }
+
+    #[test]
+    fn a_song_plays_as_the_side_chosen() {
+        let mut settings = Settings::load();
+        let song = Track { duration: Some(200), ..songs(0..1).remove(0) };
+        let video = Track { id: "v".into(), video: true, official: true, duration: Some(230), ..Default::default() };
+        let mut s = State { queue: vec![song.clone(), video.clone()], ..Default::default() };
+        // As they are: a video with its picture.
+        assert_eq!(s.plays_as(&song, &settings), Some((None, false)));
+        assert_eq!(s.plays_as(&video, &settings), Some((None, true)));
+        // The video picked, once it's found; a song without one plays as itself.
+        s.side = Some(true);
+        assert_eq!(s.plays_as(&song, &settings), None);
+        s.versions.insert("0".into(), Some(None));
+        assert_eq!(s.plays_as(&song, &settings), Some((None, false)));
+        let other = Version { track: video.clone(), offset: 12.0 };
+        s.versions.insert("0".into(), Some(Some(other.clone())));
+        let as_video = s.plays_as(&song, &settings).unwrap();
+        assert!(as_video == (Some(other), true) && s.both());
+        // Switched in the middle it goes on at the same place, and from the start at its own.
+        assert_eq!(s.take(&song, as_video.clone(), 60.0), 72.0);
+        assert!(s.place() == 60.0 && s.length == 230.0 && s.sounding() == Some(&video) && s.current() == Some(&song));
+        assert_eq!(s.take(&song, as_video.clone(), 0.0), 0.0);
+        assert_eq!(s.take(&song, as_video, 228.0), 229.0);
+        // Songs in place of videos.
+        s.side = None;
+        settings.set(settings::SHOW_VIDEOS, 0);
+        assert_eq!(s.plays_as(&video, &settings), None);
+        let other = Version { track: song.clone(), offset: -12.0 };
+        s.versions.insert("v".into(), Some(Some(other.clone())));
+        assert_eq!(s.plays_as(&video, &settings), Some((Some(other), false)));
+        settings.set(settings::PLAY_SONGS, 0);
+        assert_eq!(s.plays_as(&video, &settings), Some((None, false)));
     }
 
     #[test]

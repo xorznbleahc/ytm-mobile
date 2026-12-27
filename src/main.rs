@@ -4,6 +4,7 @@ mod account;
 mod art;
 #[allow(dead_code)] // Taken whole from Aeri.
 mod bidi;
+mod film;
 mod jsc;
 mod login;
 mod lyrics;
@@ -16,6 +17,7 @@ mod sound;
 mod translate;
 mod tv;
 mod ui;
+mod versions;
 mod yt;
 
 fn main() -> eframe::Result {
