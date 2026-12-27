@@ -46,8 +46,11 @@ const HEADING: f32 = 58.0;
 const BAR: f32 = 64.0;
 const TABS: f32 = 50.0;
 const TOP: f32 = 56.0;
-/// The player bar with the tabs beside it, on a phone held sideways.
+/// On a phone held sideways: the player bar, the tabs and playlists down the left side, and
+/// Up next at the right.
 const SLIM: f32 = 54.0;
+const RAIL: f32 = 60.0;
+const ASIDE: f32 = 290.0;
 const FIELD: f32 = 46.0;
 /// How many of the songs found show before "Show all".
 const SONGS: usize = 5;
@@ -105,6 +108,8 @@ pub struct App {
     /// Now Playing is up.
     open: bool,
     view: View,
+    /// Up next is open beside the pages of a phone held sideways.
+    aside: bool,
     /// The song's position as the player last gave it, and when.
     heard: (f64, f64),
     /// Where the queue was drawn last, and whether that's where it stays: bringing a song to
@@ -171,6 +176,7 @@ impl App {
             drift: 0.0,
             open: false,
             view: View::Cover,
+            aside: false,
             heard: (0.0, 0.0),
             list: Rect::NOTHING,
             settled: false,
@@ -674,13 +680,17 @@ impl App {
     }
 
     fn home(&mut self, ui: &mut Ui, s: &mut State, area: Rect) {
-        let logo = area.left_top() + vec2(MARGIN + 14.0, TOP / 2.0);
-        ui.painter().circle_filled(logo, 14.0, RED);
-        ui.painter().circle_stroke(logo, 8.5, egui::Stroke::new(1.5, Color32::WHITE));
-        play_glyph(ui, logo, 4.2, Color32::WHITE, false);
-        ui.painter().text(logo + vec2(23.0, 0.0), Align2::LEFT_CENTER, "Music", bold(22.0), ink());
-        self.gear(ui, area);
-        let mut list = area.with_min_y(area.top() + TOP);
+        let mut list = area;
+        // Sideways, there's only room for what matters; Settings is at the side.
+        if !wide(ui.ctx().viewport_rect()) {
+            let logo = area.left_top() + vec2(MARGIN + 14.0, TOP / 2.0);
+            ui.painter().circle_filled(logo, 14.0, RED);
+            ui.painter().circle_stroke(logo, 8.5, egui::Stroke::new(1.5, Color32::WHITE));
+            play_glyph(ui, logo, 4.2, Color32::WHITE, false);
+            ui.painter().text(logo + vec2(23.0, 0.0), Align2::LEFT_CENTER, "Music", bold(22.0), ink());
+            self.gear(ui, area.right_top() + vec2(-MARGIN - 12.0, TOP / 2.0), ink());
+            list.min.y += TOP;
+        }
         // A sign-in that failed.
         if let Some(e) = s.error.clone().filter(|_| s.current().is_none()) {
             line(ui, pos2(list.left() + MARGIN, list.top() + 10.0), list.width() - 2.0 * MARGIN, &e, regular(13.0), ERROR);
@@ -692,9 +702,12 @@ impl App {
 
     /// The account's playlists, songs, albums and artists.
     fn library(&mut self, ui: &mut Ui, s: &mut State, area: Rect) {
-        ui.painter().text(area.left_top() + vec2(MARGIN, TOP / 2.0), Align2::LEFT_CENTER, "Library", bold(22.0), ink());
-        self.gear(ui, area);
-        let list = area.with_min_y(area.top() + TOP);
+        let mut list = area;
+        if !wide(ui.ctx().viewport_rect()) {
+            ui.painter().text(area.left_top() + vec2(MARGIN, TOP / 2.0), Align2::LEFT_CENTER, "Library", bold(22.0), ink());
+            self.gear(ui, area.right_top() + vec2(-MARGIN - 12.0, TOP / 2.0), ink());
+            list.min.y += TOP;
+        }
         if !s.signed_in {
             let at = list.center_top() + vec2(0.0, 90.0);
             ui.painter().text(at, Align2::CENTER_CENTER, LIBRARY_ICON, icon(44.0), soft());
@@ -716,11 +729,12 @@ impl App {
         self.page(ui, s, &Browse::new(LIBRARY[self.library].1), list.with_min_y(list.top() + 50.0));
     }
 
-    /// Opens Settings, from a page's top right.
-    fn gear(&mut self, ui: &Ui, area: Rect) {
-        if button(ui, pos2(area.right() - MARGIN - 12.0, area.top() + TOP / 2.0), GEAR, 22.0, ink(), "Settings") {
+    /// Opens Settings.
+    fn gear(&mut self, ui: &Ui, at: Pos2, color: Color32) {
+        let opened = &mut self.opened[self.tab as usize];
+        if button(ui, at, GEAR, 22.0, color, "Settings") && opened.last().is_none_or(|p| p.id != options::SETTINGS) {
+            opened.push(Browse::new(options::SETTINGS));
             self.wanted.clear();
-            self.opened[self.tab as usize].push(Browse::new(options::SETTINGS));
         }
     }
 
@@ -826,14 +840,27 @@ impl App {
         }
         let cover = Rect::from_center_size(pos2(rect.left() + MARGIN + 22.0, rect.center().y), Vec2::splat(44.0));
         self.cover(ui, s, track.cover.as_deref(), THUMB_PX, false, cover, self.look.thumb);
-        let end = rect.right() - 12.0 - TOUCH * 2.0;
+        let wide = wide(ui.ctx().viewport_rect());
+        let end = if wide { rect.center().x - 82.0 } else { rect.right() - 12.0 - TOUCH * 2.0 };
         let (x, width) = (cover.right() + 12.0, end - cover.right() - 20.0);
         line(ui, pos2(x, rect.center().y - 9.0), width, &track.title, semibold(15.0), ink());
         let (under, color) = under_title(s, track);
         line(ui, pos2(x, rect.center().y + 10.0), width, under, regular(13.0), color);
-        self.play_button(ui, s, pos2(end + TOUCH / 2.0, rect.center().y), 19.0);
-        if button(ui, pos2(end + TOUCH * 1.5, rect.center().y), FORWARD, 21.0, ink(), "Next song") {
+        let play = if wide { rect.center() } else { pos2(end + TOUCH / 2.0, rect.center().y) };
+        let apart = if wide { 60.0 } else { TOUCH };
+        self.play_button(ui, s, play, 19.0);
+        if button(ui, play + vec2(apart, 0.0), FORWARD, 21.0, ink(), "Next song") {
             self.player.send(Cmd::Next);
+        }
+        if wide {
+            if button(ui, play - vec2(apart, 0.0), BACK, 21.0, ink(), "Previous song") {
+                self.player.send(Cmd::Previous);
+            }
+            let at = pos2(rect.right() - 12.0 - TOUCH / 2.0, rect.center().y);
+            if self.aside {
+                ui.painter().circle_filled(at + vec2(0.0, 18.0), 2.5, self.accent);
+            }
+            self.aside ^= button(ui, at, QUEUE, 21.0, if self.aside { self.accent } else { ink() }, "Up next");
         }
         let part = (s.position / s.length.max(1.0)).clamp(0.0, 1.0) as f32;
         let groove = rect.with_max_y(rect.top() + 2.0);
@@ -856,16 +883,81 @@ impl App {
         }
     }
 
-    fn tabs(&mut self, ui: &Ui, rect: Rect, signed_in: bool) {
-        let width = rect.width() / 3.0;
-        for (i, (tab, glyph, label)) in [(Tab::Home, HOUSE, "Home"), (Tab::Search, SEARCH, "Search"), (Tab::Library, LIBRARY_ICON, "Library")].into_iter().enumerate() {
-            let half = Rect::from_min_size(rect.min + vec2(width * i as f32, 0.0), vec2(width, rect.height()));
-            let (clicked, color) = tap(ui, half, "tab", label, if self.tab == tab { ink() } else { soft() });
-            if self.tab == tab {
-                ui.painter().rect_filled(Rect::from_center_size(half.center_top() + vec2(0.0, 18.0), vec2(56.0, 28.0)), 14, glass(0.12));
+    fn in_settings(&self) -> bool {
+        self.opened[self.tab as usize].last().is_some_and(|p| p.id.starts_with(options::SETTINGS))
+    }
+
+    /// Down the left side of a phone held sideways: the tabs, the account's playlists and Settings.
+    fn rail(&mut self, ui: &mut Ui, s: &mut State, rect: Rect) {
+        self.tabs(ui, rect, true, s.signed_in);
+        let color = if self.in_settings() { self.accent } else { ink() };
+        self.gear(ui, pos2(rect.center().x, rect.bottom() - TOUCH / 2.0), color);
+        if !s.signed_in {
+            return;
+        }
+        let list = Rect::from_x_y_ranges(rect.x_range(), rect.top() + 3.0 * TOUCH + 9.0..=rect.bottom() - TOUCH);
+        ui.painter().hline(rect.shrink2(vec2(14.0, 0.0)).x_range(), list.top() - 5.0, egui::Stroke::new(1.0, glass(0.15)));
+        let browse = Browse::new(LIBRARY[0].1);
+        let page = match s.pages.get(&browse) {
+            None => {
+                s.pages.insert(browse.clone(), None);
+                return self.player.send(Cmd::Open(browse));
             }
-            ui.painter().text(half.center_top() + vec2(0.0, 18.0), Align2::CENTER_CENTER, glyph, icon(19.0), color);
-            ui.painter().text(half.center_top() + vec2(0.0, 41.0), Align2::CENTER_CENTER, label, semibold(11.0), color);
+            // What went wrong is said in Library.
+            Some(None | Some(Err(_))) => return,
+            Some(Some(Ok(page))) => page.clone(),
+        };
+        self.scroll(ui, list, "rail", |app, ui| {
+            let cards = page.shelves.iter().filter_map(|shelf| if let Items::Grid(cards) = &shelf.items { Some(cards) } else { None });
+            for (i, c) in cards.flatten().enumerate() {
+                let (_, row) = ui.allocate_space(vec2(ui.available_width(), TOUCH));
+                let (clicked, _) = tap(ui, row, ("rail", i), &c.title, ink());
+                let picture = Rect::from_center_size(row.center(), Vec2::splat(36.0));
+                app.cover(ui, s, c.cover.as_deref(), THUMB_PX, false, picture, app.look.thumb);
+                if c.cover.is_none() || app.settings.on(HIDE_COVERS) {
+                    let first = c.title.chars().next().unwrap_or_default();
+                    ui.painter().text(picture.center(), Align2::CENTER_CENTER, first, semibold(16.0), ink());
+                }
+                let opened = &mut app.opened[app.tab as usize];
+                if matches!((&c.target, opened.last()), (Target::Page(page), Some(last)) if page == last) {
+                    ui.painter().rect_stroke(picture, app.look.thumb, egui::Stroke::new(2.0, app.accent), egui::StrokeKind::Outside);
+                } else if clicked {
+                    // From one to the next, there's nothing to go back through.
+                    opened.clear();
+                    app.go(&c.target);
+                }
+            }
+            if page.more.is_some() && ui.cursor().top() < list.bottom() + list.height() {
+                app.player.send(Cmd::More(browse.clone()));
+            }
+        });
+    }
+
+    /// The tabs in a row; or, down the side, one under the other and without their names.
+    fn tabs(&mut self, ui: &Ui, rect: Rect, down: bool, signed_in: bool) {
+        let width = rect.width() / 3.0;
+        // Settings has its own place at the side.
+        let settings = down && self.in_settings();
+        for (i, (tab, glyph, label)) in [(Tab::Home, HOUSE, "Home"), (Tab::Search, SEARCH, "Search"), (Tab::Library, LIBRARY_ICON, "Library")].into_iter().enumerate() {
+            let on = self.tab == tab && !settings;
+            let part = if down {
+                Rect::from_min_size(rect.min + vec2(0.0, TOUCH * i as f32), vec2(rect.width(), TOUCH))
+            } else {
+                Rect::from_min_size(rect.min + vec2(width * i as f32, 0.0), vec2(width, rect.height()))
+            };
+            let (clicked, color) = tap(ui, part, "tab", label, if on && down { self.accent } else if on || down { ink() } else { soft() });
+            if down {
+                ui.painter().text(part.center(), Align2::CENTER_CENTER, glyph, icon(22.0), color);
+                if on {
+                    ui.painter().circle_filled(part.center() + vec2(0.0, 18.0), 2.5, self.accent);
+                }
+            } else {
+                if on {
+                    ui.painter().rect_filled(Rect::from_center_size(part.center_top() + vec2(0.0, 18.0), vec2(56.0, 28.0)), 14, glass(0.12));
+                }
+                ui.painter().text(part.center_top() + vec2(0.0, 18.0), Align2::CENTER_CENTER, glyph, icon(19.0), color);
+                ui.painter().text(part.center_top() + vec2(0.0, 41.0), Align2::CENTER_CENTER, label, semibold(11.0), color);
+            }
             if clicked {
                 // Tapped again, a tab goes back to its start. From there Home and Library load
                 // anew, and Search is typed in.
@@ -947,7 +1039,7 @@ impl App {
         };
         self.settled = std::mem::replace(&mut self.list, list) == list;
         match self.view {
-            View::Queue => self.queue(ui, s, list),
+            View::Queue => self.queue(ui, s, list, "now playing"),
             View::Lyrics if s.picture => _ = self.note(ui, list, "Music videos play without lyrics. Pick Song to read along.", soft()),
             View::Lyrics => self.lyrics(ui, s, &heard, list),
             // As wide as the screen: a video is wider than it's high.
@@ -1371,15 +1463,17 @@ impl App {
         });
     }
 
-    fn queue(&mut self, ui: &mut Ui, s: &mut State, area: Rect) {
+    /// The songs that play after another. `place` tells apart the two it may be seen in at once.
+    fn queue(&mut self, ui: &mut Ui, s: &mut State, area: Rect, place: &'static str) {
         let queue = std::mem::take(&mut s.queue);
         let index = s.index;
-        self.scroll(ui, area, "queue", |app, ui| {
+        let at = Id::unique(("queue at", place));
+        self.scroll(ui, area, ("queue", place), |app, ui| {
             for (i, t) in queue.iter().enumerate() {
                 let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW));
-                if app.settled && i == index && ui.data_mut(|d| d.get_temp::<usize>(Id::unique("queue at")) != Some(index)) {
+                if app.settled && i == index && ui.data_mut(|d| d.get_temp::<usize>(at) != Some(index)) {
                     // The playing song comes into sight when it changes.
-                    ui.data_mut(|d| d.insert_temp(Id::unique("queue at"), index));
+                    ui.data_mut(|d| d.insert_temp(at, index));
                     ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
                 if app.song(ui, s, t, rect, ui.scope_id().with(("queue", i)), None, true) {
@@ -1516,13 +1610,17 @@ impl App {
 
     /// The tabs' pages, and the player bar and tabs under them.
     fn under(&mut self, ui: &mut Ui, s: &mut State, track: Option<&Track>, screen: Rect, area: Rect, finger: Option<(Pos2, Pos2)>) {
-        // Side by side where there's more width than height.
+        // Held sideways, the tabs go down the side: there's more width than height.
         let wide = wide(screen);
-        let high = if wide { SLIM } else { TABS + if track.is_some() { BAR } else { 0.0 } };
+        let high = if wide { 0.0 } else { TABS } + if track.is_none() { 0.0 } else if wide { SLIM } else { BAR };
         let panel = Rect::from_min_max(pos2(screen.left(), area.bottom() - high), screen.max);
-        let tabs = Rect::from_min_max(pos2(area.left(), area.bottom() - if wide { SLIM - 2.0 } else { TABS }), area.max);
-        let tabs = if wide && track.is_some() { tabs.with_min_x(area.right() - 216.0) } else { tabs };
-        let content = area.with_max_y(panel.top());
+        let mut content = area.with_max_y(panel.top());
+        let rail = content.with_max_x(content.left() + RAIL);
+        let aside = wide && self.aside && track.is_some();
+        if wide {
+            content.min.x = rail.right();
+            content.max.x -= if aside { ASIDE } else { 0.0 };
+        }
         let opened = &mut self.opened[self.tab as usize];
         if let Some(page) = opened.last().cloned() {
             let back = pos2(content.left() + 24.0, content.top() + 24.0);
@@ -1546,12 +1644,31 @@ impl App {
         } else {
             self.library(ui, s, content);
         }
-        ui.painter().rect_filled(panel, 0, shade(0.6));
+        if wide {
+            ui.painter().rect_filled(Rect::from_min_max(screen.min, pos2(rail.right(), panel.top())), 0, shade(0.3));
+            self.rail(ui, s, rail);
+            let shown = ui.ctx().animate_bool_with_time(Id::unique("aside"), aside, self.settings.motion(0.2));
+            if shown > 0.0 {
+                let right = area.right() - ASIDE + (1.0 - shown) * (screen.right() - area.right() + ASIDE);
+                let list = Rect::from_min_size(pos2(right, area.top()), vec2(ASIDE, content.height()));
+                ui.painter().rect_filled(Rect::from_min_max(pos2(right, screen.top()), pos2(screen.right(), panel.top())), 0, shade(0.3));
+                line(ui, list.left_top() + vec2(MARGIN, 24.0), ASIDE - 2.0 * MARGIN, "Up next", bold(18.0), ink());
+                let list = list.with_min_y(list.top() + 46.0);
+                self.settled = std::mem::replace(&mut self.list, list) == list;
+                self.queue(ui, s, list, "aside");
+            }
+        }
+        // Without a song there's nothing under the pages of a phone held sideways.
+        if high > 0.0 {
+            ui.painter().rect_filled(panel, 0, shade(0.6));
+        }
         if let Some(t) = track {
-            let bar = if wide { Rect::from_min_max(pos2(area.left(), panel.top()), pos2(tabs.left(), area.bottom())) } else { panel.with_max_y(panel.top() + BAR) };
+            let bar = if wide { area.with_min_y(panel.top()) } else { panel.with_max_y(panel.top() + BAR) };
             self.bar(ui, s, t, bar);
         }
-        self.tabs(ui, tabs, s.signed_in);
+        if !wide {
+            self.tabs(ui, area.with_min_y(area.bottom() - TABS), false, s.signed_in);
+        }
     }
 }
 
@@ -1720,7 +1837,7 @@ mod tests {
         assert!(!phone.app.open);
     }
 
-    /// The same with the phone held sideways: the bar beside the tabs, the controls beside
+    /// The same with the phone held sideways: the tabs down the side, the controls beside
     /// the cover, and Up next beside the controls.
     #[test]
     fn taps_reach_what_they_should_sideways() {
@@ -1728,7 +1845,7 @@ mod tests {
         phone.size = vec2(852.0, 393.0);
         phone.app.player.send(Cmd::Play(vec![song("one"), song("two")], 0));
         std::thread::sleep(std::time::Duration::from_millis(100));
-        phone.tap(pos2(852.0 - 36.0, 393.0 - 30.0));
+        phone.tap(pos2(RAIL / 2.0, TOUCH * 2.5));
         assert!(phone.app.tab == Tab::Library && !phone.app.open);
         phone.tap(pos2(200.0, 393.0 - 30.0));
         assert!(phone.app.open);
@@ -1744,6 +1861,51 @@ mod tests {
         assert!(phone.app.view == View::Queue);
         phone.tap(pos2(650.0, TOP + ROW * 1.5));
         assert_eq!(phone.playing().as_deref(), Some("two"));
+    }
+
+    /// The side of a phone held sideways opens playlists and Settings; the bar's Up next opens
+    /// beside the pages.
+    #[test]
+    fn the_side_has_playlists_and_up_next() {
+        let mut phone = Phone::new();
+        phone.size = vec2(852.0, 393.0);
+        let list = |i: i32| Card { title: format!("list {i}"), subtitle: String::new(), cover: None, round: false, target: Target::Page(Browse::new(format!("VL{i}"))) };
+        // Once the player has looked whether someone is signed in.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let lists = Page { shelves: vec![Shelf { strap: None, title: String::new(), items: Items::Grid((0..9).map(list).collect()) }], ..Default::default() };
+        {
+            let mut s = phone.app.player.state();
+            s.signed_in = true;
+            s.pages.insert(Browse::new(LIBRARY[0].1), Some(Ok(lists.into())));
+            for i in 0..9 {
+                s.pages.insert(Browse::new(format!("VL{i}")), Some(Ok(Arc::default())));
+            }
+        }
+        let row = |i: f32| pos2(RAIL / 2.0, 3.0 * TOUCH + 9.0 + TOUCH * (i + 0.5));
+        phone.tap(row(0.0));
+        phone.tap(row(1.0));
+        assert_eq!(phone.app.opened[0], [Browse::new("VL1")], "one in place of the other");
+        // More of them come up from below.
+        phone.swipe(row(2.0), row(0.0));
+        phone.tap(row(1.0));
+        assert!(phone.app.opened[0].len() == 1 && phone.app.opened[0][0] != Browse::new("VL1"));
+        let gear = pos2(RAIL / 2.0, 393.0 - TOUCH / 2.0);
+        phone.tap(gear);
+        phone.tap(gear);
+        assert!(phone.app.opened[0].len() == 2 && phone.app.in_settings());
+        phone.tap(pos2(RAIL / 2.0, TOUCH / 2.0));
+        assert!(phone.app.opened[0].is_empty());
+
+        phone.app.player.send(Cmd::Play(vec![song("one"), song("two")], 0));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let queue = pos2(852.0 - 34.0, 393.0 - SLIM / 2.0);
+        phone.tap(queue);
+        phone.tap(pos2(852.0 - ASIDE + 100.0, 46.0 + ROW * 1.5));
+        assert!(phone.playing().as_deref() == Some("two") && !phone.app.open);
+        phone.tap(pos2(852.0 / 2.0 - 60.0, 393.0 - SLIM / 2.0));
+        assert_eq!(phone.playing().as_deref(), Some("one"));
+        phone.tap(queue);
+        assert!(!phone.app.aside);
     }
 
     /// A song that has a video has the switch; the video fills the screen of a phone held
