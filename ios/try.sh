@@ -46,6 +46,9 @@ shot 4-list "$2"
 xcrun simctl launch "$phone" com.apple.Preferences
 sleep 35
 
+# Set for a function, it stays set after it.
+unset SIMCTL_CHILD_YTM_TEST_LENGTH
+
 # A music video: its picture upright, then over the whole screen of a phone held sideways,
 # and again after a while in the background. Apple's test video shows its own time, to hold
 # against the song's.
@@ -59,6 +62,8 @@ sleep 10
 xcrun simctl launch "$phone" "$id"
 sleep 5
 shot 8-video-back "$2"
+
+unset SIMCTL_CHILD_YTM_TEST_FILM SIMCTL_CHILD_YTM_TEST_SIDEWAYS
 
 # YouTube's player script solved by the phone's JavaScript, then Google's sign-in page.
 SIMCTL_CHILD_YTM_TEST_SIGN_IN=1 xcrun simctl launch --terminate-running-process --stderr="$PWD/$2/sign-in.txt" "$phone" "$id"
@@ -75,5 +80,7 @@ grep -q "playing in the background" "$2/playlist.txt"
 test "$(grep -c "\(starting\|went on to\) song .* in the background" "$2/short.txt")" -ge 2
 grep -q "picture [0-9]*x[0-9]*" "$2/video.txt"
 grep -q "playing in the background" "$2/video.txt"
+# Still the video, not songs after it.
+! grep -q "went on to" "$2/video.txt" || exit 1
 grep -q "player solves" "$2/sign-in.txt"
 grep -q "sign-in page shown" "$2/sign-in.txt"
